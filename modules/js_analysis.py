@@ -22,9 +22,8 @@ Reads only INSCOPE_domain.txt (Stage 3's locked scope gate output).
                                        found by jsleak is actually still *live*;
                                        also scans recovered_src/ + beautified/)
   semgrep --config auto --verbose  -> JS/semgrep.txt (opt-in --js-semgrep —
-                                       reversal of an earlier "dropped" call,
-                                       see CLAUDE.md: still a weak fit for
-                                       minified black-box JS, so it's additive
+                                       still a weak fit for minified
+                                       black-box JS, so it's additive
                                        and gated, never a default/load-bearing
                                        source the way jsleak is)
   nuclei credential-disclosure      -> JS/nuclei_js.txt (opt-in --vuln-scan,
@@ -429,10 +428,9 @@ def _run_trufflehog(js_live_file: Path, outfile: Path, timeout: int, engagement_
 # ---------------------------------------------------------- semgrep (opt-in only)
 
 def _run_semgrep(js_live_file: Path, outfile: Path, timeout: int, engagement_root: Path, extra_scan_dirs: list[Path] | None = None) -> ToolResult:
-    """Opt-in (--js-semgrep). Per CLAUDE.md this was previously dropped as "wrong
-    tool for black-box minified JS" — that's still largely true for the raw
-    minified bundle (semgrep's value is AST pattern matching against readable
-    source), but recovered source-map output / js-beautify'd copies in
+    """Opt-in (--js-semgrep). A weak fit for raw minified JS (semgrep's value
+    is AST pattern matching against readable source), but recovered source-map
+    output / js-beautify'd copies in
     extra_scan_dirs give it something much closer to real source to work with.
     Still additive and gated, never a default/load-bearing source like jsleak.
     """

@@ -39,16 +39,16 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
-# Some tools are legitimately slow (full amass enum, nuclei's CVE+DNS template
-# sets, arjun's per-param probing, nikto's full check battery) and routinely
-# blow past the shared --timeout default before producing any output at all.
+# Some tools are legitimately slow (nuclei's CVE+DNS template sets, arjun's
+# per-param probing, nikto's full check battery) and routinely blow past the
+# shared --timeout default before producing any output at all.
 # Rather than raising the global default for every tool, each of these gets a
 # floor it's never run under even if --timeout is set lower.
 SLOW_TOOL_MIN_TIMEOUT = {
-    "amass": 600,
     "arjun": 400,
     "nuclei": 900,
     "nikto": 400,
+    "whatweb": 300,  # parses every alive host fully; passive but chatty
 }
 
 
@@ -112,7 +112,10 @@ def read_lines(path: Path) -> list[str]:
     if not path.exists():
         return []
     out = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        # utf-8-sig transparently drops a BOM that Windows tooling sometimes
+        # leaves on the first line; without it, an anchored regex at the
+        # start of line 1 silently fails to match.
         s = line.strip()
         if s and not s.startswith("#"):
             out.append(s)
@@ -121,7 +124,9 @@ def read_lines(path: Path) -> list[str]:
 
 def write_lines(path: Path, lines: list[str]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+    # encoding pinned: findings/rationales carry UTC-8 arrows and dashes that
+    # a cp1252 default codec would choke on (spotted on a Windows scratch run)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return path
 
 
@@ -131,11 +136,30 @@ def count_lines(path: Path) -> int:
     return sum(1 for ln in path.read_text(errors="replace").splitlines() if ln.strip())
 
 
-def save_raw(engagement_root: Path, name: str, stdout: str = "", stderr: str = "") -> Path:
+def http_session():
+    """Shared requests session for the pipeline's native passive probes."""
+    import requests
+    return requests.Session()
+
+
+# TimeoutExpired.stdout/.stderr are always bytes (even when the subprocess.run
+# call used text=True — CPython builds the exception from raw pipes before
+# decoding). All the `except TimeoutExpired: save_raw(..., exc.stdout, ...)`
+# call sites therefore feed bytes into here; decode centrally so every caller
+# can keep passing either str or bytes.
+def _as_text(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def save_raw(engagement_root: Path, name: str, stdout: str | bytes = "", stderr: str | bytes = "") -> Path:
     """Write a tool's unmodified stdout(+stderr) to RAW/raw_<name>.txt.
 
     `name` should be the same base name already used for that tool's real
-    Rule-1 output file (e.g. "amass.txt", "ffuf_host.example.com.txt"), so
+    Rule-1 output file (e.g. "subfinder.txt", "ffuf_host.example.com.txt"), so
     the raw copy's identity matches the processed file's identity 1:1.
     """
     raw_dir = engagement_root / "RAW"
@@ -143,9 +167,10 @@ def save_raw(engagement_root: Path, name: str, stdout: str = "", stderr: str = "
     dest = raw_dir / f"raw_{name}"
     if not dest.name.endswith(".txt"):
         dest = dest.with_suffix(dest.suffix + ".txt") if dest.suffix else dest.with_name(dest.name + ".txt")
-    parts = [stdout or ""]
-    if stderr and stderr.strip():
-        parts.append("\n--- stderr ---\n" + stderr)
+    parts = [_as_text(stdout)]
+    stderr_text = _as_text(stderr)
+    if stderr_text.strip():
+        parts.append("\n--- stderr ---\n" + stderr_text)
     dest.write_text("".join(parts))
     return dest
 

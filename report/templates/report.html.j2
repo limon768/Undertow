@@ -420,22 +420,6 @@
   </section>
 
   <section>
-    <h2>OSINT / Email Gathering</h2>
-    {% if data.emails %}
-    <table>
-      <thead><tr><th>Email</th><th>Source</th></tr></thead>
-      <tbody>
-      {% for e in data.emails %}
-        <tr><td><code>{{ e.email }}</code></td><td>{{ e.source }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    {% else %}
-    <div class="empty">No emails gathered.</div>
-    {% endif %}
-  </section>
-
-  <section>
     <h2>Screenshots (EyeWitness)</h2>
     {% if data.screenshots %}
     <div class="screenshot-grid">

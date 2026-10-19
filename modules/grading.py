@@ -1,6 +1,6 @@
-"""Stage 11 — Grading / Attack Vector Scoring for UNDERTOW (core deliverable).
+"""Stage 10 — Grading / Attack Vector Scoring for UNDERTOW (core deliverable).
 
-Reads the output files Stages 4–10 actually produced, grades each finding
+Reads the output files Stages 2–9 actually produced, grades each finding
 Critical/High/Medium/Low/Info with a one-line rationale, and sorts the whole
 list most-likely-vulnerable -> least-likely (absolute rule 7 — that ranking,
 not raw counts, is the report's primary view).
@@ -11,10 +11,10 @@ mandate, capped at 8, do not add a 9th without dropping/merging one):
 
 Absolute rule 5: Loot/vuln_candidates/* (gf-pattern matches) are a manual-
 verification checklist, never auto-graded, and this module never reads that
-directory. Stage 10's All_Emails.txt is OSINT for the user's own manual
-password-spray process, not a vulnerability — also never graded here.
+directory. OSINT / email gathering is intentionally out of the graded
+pipeline — that data feeds manual engagement processes, never a graded vuln.
 
-Output: attack_vectors.json (full structured list, for Stage 12's report) and
+Output: attack_vectors.json (full structured list, for Stage 11's report) and
 attack_vectors.txt (human-readable ranked summary) at the engagement root.
 """
 from __future__ import annotations
@@ -25,7 +25,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import runner
+from . import knowledge, runner
+from .knowledge import DANGEROUS_PATHS, FRAMEWORK_PROFILES  # single source of truth: modules/knowledge.py
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 VTYPE_LABELS = {
@@ -47,6 +48,87 @@ RISKY_PORTS = {
     "5432": ("PostgreSQL exposed externally", "medium", "network"),
 }
 SENSITIVE_PATH_RE = re.compile(r"\.(env|git|sql|bak|zip|tar|gz|old|swp|config)\b|backup|\.env", re.IGNORECASE)
+
+
+def _load_frameworks(root: Path) -> dict[str, str]:
+    """Parse Stage 2's subdomain/framework_map.txt into {host: fingerprint}.
+
+    Line shape is "<host> -> <Tech, Tech | server: nginx>" (same arrow
+    convention as reverse_dns.txt). Values stay verbatim so graders can
+    substring-match framework names case-insensitively.
+    """
+    out = {}
+    for line in runner.read_lines(root / "subdomain" / "framework_map.txt"):
+        if " -> " not in line:
+            continue
+        host, _, fingerprint = line.partition(" -> ")
+        out[host.strip().lower()] = fingerprint.strip()
+    return out
+
+
+# ------------------------------------- per-stack manual test plan (Stage 10)
+
+def _profiles_for_fingerprint(fingerprint: str) -> list:
+    """Profiles whose key or label appears in a Stage 2/whatweb fingerprint
+    string (e.g. 'Laravel, PHP/8.2 | server: nginx')."""
+    lw = (fingerprint or "").lower()
+    out = []
+    for profile in FRAMEWORK_PROFILES.values():
+        if profile.key in lw or profile.label.split()[0].lower() in lw:
+            out.append(profile)
+    return out
+
+
+def _write_manual_test_plan(root: Path, frameworks: dict[str, str]) -> Path | None:
+    """Derived analysis (not a tool output, not a graded finding): per-stack
+    prioritized manual-testing checklist. Manual-verification tier per rule 5
+    — confirmation is the operator's job; severity levels here are the stack's
+    *frequency* as a root cause, not a graded asset finding."""
+    profile_hosts: dict[str, list[str]] = {}
+    for host, fingerprint in frameworks.items():
+        for profile in _profiles_for_fingerprint(fingerprint):
+            profile_hosts.setdefault(profile.key, []).append(host)
+    if not profile_hosts:
+        return None
+
+    lines = [
+        "# Per-stack manual test plan — auto-derived from Stage 2 fingerprints",
+        "# Hypotheses to confirm manually; never auto-graded (rule 5). Priority",
+        "# reflects how often a bug class is the root cause on a given stack.",
+        "",
+    ]
+    for key in sorted(profile_hosts):
+        profile = FRAMEWORK_PROFILES[key]
+        hosts = sorted(set(profile_hosts[key]))
+        lines.append(f"== {profile.label} — {len(hosts)} host(s): {', '.join(hosts)}")
+        if profile.config_files:
+            lines.append(f"   config paths worth confirming exposure: {', '.join(profile.config_files)}")
+        priorities = {}
+        for cls, level, why in knowledge.priority_classes(profile):
+            priorities.setdefault(level, []).append((cls, why))
+        for level in ("high", "moderate", "conditional"):
+            entries = priorities.get(level)
+            if not entries:
+                continue
+            heading = {
+                "high": "   confirm first (no built-in mitigation / frequent root cause):",
+                "moderate": "   then (foot-guns, mitigable):",
+                "conditional": "   conditional (depends on app config):",
+            }[level]
+            lines.append(heading)
+            for idx, (cls, why) in enumerate(entries, 1):
+                lines.append(f"     {idx}. [{knowledge.BUG_CLASS_LABELS[cls]}] {why}")
+        if profile.recon_endpoints:
+            lines.append(f"   endpoints worth checking manually: {', '.join(profile.recon_endpoints)}")
+        lines.append("")
+    lines.append("Note: stack focus is guidance, not coverage — uncovered stacks")
+    lines.append("fall back to the generic web checklist in the vuln-candidates dir.")
+
+    outfile = root / "Loot" / "manual_test_plan.txt"
+    outfile.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_lines(outfile, lines)
+    return outfile
+
 
 
 @dataclass
@@ -122,21 +204,70 @@ def _grade_nowaf(root: Path) -> list[Finding]:
     ]
 
 
-def _grade_ffuf(root: Path) -> list[Finding]:
+def _grade_ffuf(root: Path, frameworks: dict[str, str] | None = None) -> list[Finding]:
+    """Grade content-discovery hits, most-specific first.
+
+    1. Exact match against the curated dangerous-path/leak manifest — tailored
+       severity + framework-aware rationale.
+    2. Fallback: generic sensitive-path regex from before (backups, .sql, ...).
+    """
+    frameworks = frameworks or {}
     findings = []
     dirbrute = root / "dirbrute"
     if not dirbrute.exists():
         return findings
     for f in sorted(dirbrute.glob("ffuf_*.txt")):
         host = f.stem.removeprefix("ffuf_")
+        fw = frameworks.get(host.lower(), "") or frameworks.get(
+            host.removeprefix("www.").lower(), "")
+        fw_tag = f" Fingerprinted as {fw.split(' | ')[0]}." if fw else ""
         for line in runner.read_lines(f):
-            if "[200]" in line and SENSITIVE_PATH_RE.search(line):
-                path = line.split(" [", 1)[0]
+            m = re.match(r"^(/\S*)\s*[\[(](\d+)", line)
+            if not m or m.group(2) != "200":
+                continue
+            path = m.group(1)
+            for pattern, severity, vtype, title, rationale, fw_overrides in DANGEROUS_PATHS:
+                if not re.search(pattern, path, re.IGNORECASE):
+                    continue
+                sev, vt, why = severity, vtype, rationale
+                for fw_sub, (os_sev, os_vtype, os_why) in fw_overrides.items():
+                    if fw_sub in fw.lower():
+                        sev, vt, why = os_sev, os_vtype, os_why
+                        break
                 findings.append(Finding(
-                    "medium", "misconfig", "Sensitive-looking path discovered via content bruteforce",
-                    f"{host}{path}", "Filename pattern suggests a backup/config/VCS file — confirm and remediate exposure.",
-                    "Web Discovery",
+                    sev, vt, title, f"{host}{path}",
+                    f"{why}{fw_tag}", "Web Discovery",
                 ))
+                break
+            else:
+                if SENSITIVE_PATH_RE.search(path):
+                    findings.append(Finding(
+                        "medium", "misconfig", "Sensitive-looking path discovered via content bruteforce",
+                        f"{host}{path}",
+                        f"Filename pattern suggests a backup/config/VCS file — confirm and remediate exposure.{fw_tag}",
+                        "Web Discovery",
+                    ))
+    return findings
+
+
+def _grade_deser_cookies(root: Path) -> list[Finding]:
+    findings = []
+    for line in runner.read_lines(root / "MISC" / "deser_cookies.txt"):
+        if line.startswith("#") or "info only" in line:
+            continue  # legend + ungraded context lines (JWT with a sane algorithm)
+        asset, sep, rest = line.partition(" -> ")
+        if not sep:
+            continue
+        if "alg:none" in line:
+            findings.append(Finding(
+                "high", "access", "JWT with alg:none observed", asset.strip(),
+                "Unsigned JWT — claims unverifiable; classic none/RS256→HS256 forgery surface.", "Service Checks",
+            ))
+        else:
+            findings.append(Finding(
+                "high", "injection", "Serialization format fingerprinted in cookie", asset.strip(),
+                rest.strip() + " — verify the value is user-controlled and reaches a deserializer.", "Service Checks",
+            ))
     return findings
 
 
@@ -355,7 +486,7 @@ def _grade_nikto(root: Path) -> list[Finding]:
 
 GRADERS = [
     _grade_login_endpoints, _grade_shodan, _grade_risky_ports,
-    _grade_nowaf, _grade_ffuf, _grade_cariddi,
+    _grade_nowaf, _grade_cariddi, _grade_deser_cookies,
     _grade_jsleak_trufflehog, _grade_semgrep,
     _grade_cloud_assets,
     _grade_wpscan, _grade_ssl, _grade_ssh_audit, _grade_ike, _grade_subzy,
@@ -363,16 +494,25 @@ GRADERS = [
 ]
 
 
-def run_stage11(engagement_root: Path, *, vuln_scan: bool = False) -> list[Finding]:
+def run_stage10(engagement_root: Path, *, vuln_scan: bool = False) -> list[Finding]:
     """Reads every graded source file Stages 2-9 may have produced and returns
     the full finding list, sorted most-likely-vulnerable -> least-likely
     (severity first, then vtype slot order as a stable tie-break).
+
+    Stage 2's framework_map.txt is loaded first and passed to the ffuf grader,
+    whose manifest entries override severity/rationale per detected framework
+    (e.g. a .env hit on a Laravel host grades critical, not high). The same
+    fingerprint map also derives the per-stack manual test plan written to
+    Loot/manual_test_plan.txt.
 
     Writes attack_vectors.json + attack_vectors.txt to the engagement root.
     """
     findings: list[Finding] = []
     for grader in GRADERS:
         findings.extend(grader(engagement_root))
+    frameworks = _load_frameworks(engagement_root)
+    findings.extend(_grade_ffuf(engagement_root, frameworks))
+    _write_manual_test_plan(engagement_root, frameworks)
 
     if vuln_scan:
         findings.extend(_grade_nuclei(engagement_root, "nuclei.txt", "Service Checks"))
@@ -386,7 +526,7 @@ def run_stage11(engagement_root: Path, *, vuln_scan: bool = False) -> list[Findi
     json_path.write_text(json.dumps(
         [{"rank": i + 1, **asdict(f), "vtype_label": f.vtype_label()} for i, f in enumerate(findings)],
         indent=2,
-    ))
+    ), encoding="utf-8")
 
     txt_path = engagement_root / "attack_vectors.txt"
     lines = [f"# {len(findings)} finding(s), ranked most-likely-vulnerable -> least-likely", ""]

@@ -16,6 +16,8 @@ was removed entirely. nuclei/nikto specifically are opt-in behind
   subzy (subdomain takeover, every in-scope host)     -> MISC/subzy.txt
   socialhunter (broken social links)                  -> MISC/socialhunter.txt
   git exposure check (/.git/HEAD)                     -> MISC/git_exposure.txt
+  deser/JWT cookie fingerprint (untrusted-            -> MISC/deser_cookies.txt
+  deser / signed-object magic markers, passive GET per host)
   clickjack PoC generation (X-Frame-Options/CSP)      -> MISC/clickjack_poc.html
   nuclei (opt-in --vuln-scan)                         -> MISC/nuclei.txt
   nikto (opt-in --vuln-scan)                          -> MISC/nikto_<host>.txt
@@ -38,7 +40,7 @@ from pathlib import Path
 
 import requests
 
-from . import runner
+from . import knowledge, runner
 from .runner import StageResult, ToolResult
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -435,6 +437,96 @@ def _run_clickjack(hosts: list[str], outdir: Path, timeout: int) -> ToolResult:
     return ToolResult(tool="clickjack", ran=True, returncode=0, outfile=outfile, lines=len(verdicts))
 
 
+# ------------------------------------------------- deser/JWT cookie fingerprints
+
+# Wire-format fingerprints for untrusted-deserialization surfaces (Java/.NET/
+# Python/PHP/Node magic markers) plus JWT `alg:none` cross-checking. Passive:
+# cookies are read off a
+# single GET per host — same non-intrusive tier as the git-exposure clickjack
+# checks. Cookie values are URL-decoded and Base64-decoded before matching so
+# the magic markers are caught however they travel.
+DESER_COOKIE_FORMATS = knowledge.DESER_COOKIE_FORMATS
+
+
+def _jwt_cookie_alg(value: str) -> str | None:
+    """Return the JWT 'alg' claim when the value carries a JWT, else None.
+
+    The value may be raw (eyJ...) or URL-encoded; the header is the first
+    Base64url segment, possibly unpadded.
+    """
+    import base64
+    import binascii
+    import json
+    from urllib.parse import unquote
+
+    for candidate in (value, unquote(value)):
+        seg = candidate.split(".")[0].replace("+", "-").replace("/", "_")
+        if not seg.lower().startswith("eyj"):
+            continue
+        try:
+            seg += "=" * (-len(seg) % 4)
+            header = json.loads(base64.urlsafe_b64decode(seg))
+        except (binascii.Error, ValueError):
+            continue
+        alg = header.get("alg") if isinstance(header, dict) else None
+        if isinstance(alg, str):
+            return alg
+    return None
+
+
+def _run_deser_probe(hosts: list[str], outdir: Path, timeout: int) -> ToolResult:
+    if not hosts:
+        return ToolResult(tool="deser-cookie-check", ran=False, error="no in-scope hosts")
+
+    hits = []
+    for host in hosts:
+        url = _resolve_base_url(host, timeout)
+        if not url:
+            continue
+        try:
+            resp = requests.get(url, timeout=min(timeout, 10), allow_redirects=True)
+        except requests.RequestException:
+            continue
+        # requests collapses multiple Set-Cookie headers into one comma-joined
+        # value in .headers; resp.raw exposes them individually.
+        try:
+            raw_headers = resp.raw.headers.getlist("Set-Cookie")
+        except AttributeError:
+            raw_headers = [resp.headers["Set-Cookie"]] if "Set-Cookie" in resp.headers else []
+        for raw in raw_headers:
+            name, _, value = raw.partition("=")
+            name = name.split(";")[0].strip()
+            value = value.split(";")[0].strip()  # signature/flags stripped
+            if not value:
+                continue
+            matched = next(
+                ((label, detail) for label, marker, detail in DESER_COOKIE_FORMATS
+                 if re.search(marker, value)),
+                None,
+            )
+            if matched:
+                label, detail = matched
+                hits.append(f"{host} -> {name} : {label} — {detail}")
+                continue
+            # JWT context: alg:none is a real forgery vector; any other JWT is
+            # recorded as ungraded context for the tester's manual work.
+            alg = _jwt_cookie_alg(value)
+            if alg is None:
+                continue
+            if alg.lower() == "none":
+                hits.append(f"{host} -> {name} : JWT alg:none — token carries no signature verification, forgeable")
+            else:
+                hits.append(f"{host} -> {name} : JWT (alg={alg}) — info only, monitor for RS256→HS256/kid-injection surface")
+
+    if not hits:
+        return ToolResult(tool="deser-cookie-check", ran=True, lines=0, detail="no serialization/JWT cookie patterns found")
+
+    rows = ["# Host               Cookie : Format / Detail"] + hits
+    outfile = outdir / "deser_cookies.txt"
+    runner.write_lines(outfile, rows)
+    return ToolResult(tool="deser-cookie-check", ran=True, returncode=0, outfile=outfile, lines=len(hits))
+
+
 # --------------------------------------------------------- nuclei/nikto (opt-in)
 
 def _run_nuclei(inscope_domain_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
@@ -525,6 +617,7 @@ def run_stage9(
     stage.add(_run_socialhunter(resolved_urls, misc_dir, timeout, engagement_root))
 
     stage.add(_run_git_exposure(hosts, misc_dir, timeout))
+    stage.add(_run_deser_probe(hosts, misc_dir, timeout))
     stage.add(_run_clickjack(hosts, misc_dir, timeout))
 
     if vuln_scan:

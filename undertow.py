@@ -12,9 +12,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from modules import cloud_assets, config, grading, http_probe, js_analysis, osint, ports, screenshots, scope_gate, service_checks, setup, subdomains, toolcheck, web_discovery
+from modules import cloud_assets, config, grading, http_probe, js_analysis, ports, screenshots, scope_gate, service_checks, setup, subdomains, toolcheck, web_discovery
 from report.generator_v2 import render_report_v2
 from modules.runner import StageResult, read_lines, write_lines
+from modules.progress import PipelineProgress
 
 VERSION = "0.1.0"
 
@@ -61,13 +62,12 @@ notes:
 """
 
 CHECKED_TOOLS = [
-    "amass", "subfinder", "httpx", "dnsx", "grepcidr", "cariddi", "subscraper",
+    "subfinder", "httpx", "whatweb", "dnsx", "grepcidr", "cariddi", "subscraper",
     "naabu", "nmap", "smap", "shodan",
     "katana", "gau", "gf", "arjun", "ffuf", "github-subdomains",
     "jsleak", "trufflehog", "nuclei", "semgrep", "js-beautify",
     "eyewitness", "cloud_enum",
     "wpscan", "sslscan", "testssl.sh", "ssh-audit", "ike-scan", "subzy", "socialhunter", "nikto",
-    "metagoofil", "exiftool", "crosslinked", "bridgekeeper",
 ]
 
 
@@ -109,69 +109,83 @@ def _print_stage(stage: StageResult) -> None:
 
 
 def run_pipeline(target: str, root: Path, args) -> None:
-    stage1 = subdomains.run_stage1(
-        target,
-        root,
-        timeout=args.timeout,
-        github_token=args.github_token,
-        wordlist=Path(args.wordlist) if args.wordlist else None,
-    )
+    progress = PipelineProgress(total_stages=11)
+    progress.instrument_subprocess()
+
+    with progress.stage("Stage 1 — subdomain enumeration"):
+        stage1 = subdomains.run_stage1(
+            target,
+            root,
+            timeout=args.timeout,
+            github_token=args.github_token,
+            wordlist=Path(args.wordlist) if args.wordlist else None,
+        )
     _print_stage(stage1)
 
-    stage2 = http_probe.run_stage2(stage1.outputs["all_domain"], root, timeout=args.timeout)
+    with progress.stage("Stage 2 — alive-host probe (httpx)"):
+        stage2 = http_probe.run_stage2(stage1.outputs["all_domain"], root, timeout=args.timeout)
     _print_stage(stage2)
 
     if "alive_domain" not in stage2.outputs:
         print("\n[!] Stage 2 produced no alive_domain.txt — stopping before the scope gate.")
+        print(f"    {progress.summary()}")
         return
 
-    stage3 = scope_gate.run_stage3(stage2.outputs["alive_domain"], root)
+    with progress.stage("Stage 3 — scope gate (dnsx/grepcidr)"):
+        stage3 = scope_gate.run_stage3(stage2.outputs["alive_domain"], root)
     _print_stage(stage3)
 
     if "inscope_subdomain_ip" not in stage3.outputs:
         print(f"\n[!] {stage3.tools[-1].error if stage3.tools else 'scope gate did not run'} — stopping here.")
+        print(f"    {progress.summary()}")
         return
 
     print(
         f"\n[+] Scope gate locked: {stage3.tools[0].lines} in-scope host(s) in "
         f"{root / 'subdomain' / 'INSCOPE_domain.txt'}"
     )
+    print(f"    {progress.summary()}")
 
-    stage4 = ports.run_stage4(
-        stage3.outputs["inscope_subdomain_ip"], root,
-        timeout=args.timeout, shodan_use_cli=args.shodan_use_cli,
-    )
+    with progress.stage("Stage 4 — port+service scanning"):
+        stage4 = ports.run_stage4(
+            stage3.outputs["inscope_subdomain_ip"], root,
+            timeout=args.timeout, shodan_use_cli=args.shodan_use_cli,
+        )
     _print_stage(stage4)
 
-    stage5 = web_discovery.run_stage5(
-        stage3.outputs["inscope_domain"], root,
-        timeout=args.timeout, ffuf_wordlist=Path(args.ffuf_wordlist) if args.ffuf_wordlist else None,
-    )
+    with progress.stage("Stage 5 — web/URL/param discovery"):
+        stage5 = web_discovery.run_stage5(
+            stage3.outputs["inscope_domain"], root,
+            timeout=args.timeout, ffuf_wordlist=Path(args.ffuf_wordlist) if args.ffuf_wordlist else None,
+        )
     _print_stage(stage5)
 
-    stage6 = js_analysis.run_stage6(
-        stage3.outputs["inscope_domain"], root,
-        timeout=args.timeout, vuln_scan=args.vuln_scan, js_semgrep=args.js_semgrep,
-    )
+    with progress.stage("Stage 6 — JS analysis"):
+        stage6 = js_analysis.run_stage6(
+            stage3.outputs["inscope_domain"], root,
+            timeout=args.timeout, vuln_scan=args.vuln_scan, js_semgrep=args.js_semgrep,
+        )
     _print_stage(stage6)
 
-    stage7 = screenshots.run_stage7(stage3.outputs["inscope_domain"], root, timeout=args.timeout)
+    with progress.stage("Stage 7 — screenshots (EyeWitness)"):
+        stage7 = screenshots.run_stage7(stage3.outputs["inscope_domain"], root, timeout=args.timeout)
     _print_stage(stage7)
 
-    stage8 = cloud_assets.run_stage8(args.cloud_keyword, root, timeout=args.timeout)
+    with progress.stage("Stage 8 — cloud asset enumeration"):
+        stage8 = cloud_assets.run_stage8(args.cloud_keyword, root, timeout=args.timeout)
     _print_stage(stage8)
 
-    stage9 = service_checks.run_stage9(
-        stage3.outputs["inscope_domain"], stage3.outputs["inscope_subdomain_ip"], root,
-        timeout=args.timeout, vuln_scan=args.vuln_scan, wpscan_api_token=args.wpscan_api_token,
-    )
+    with progress.stage("Stage 9 — service/vulnerability checks"):
+        stage9 = service_checks.run_stage9(
+            stage3.outputs["inscope_domain"], stage3.outputs["inscope_subdomain_ip"], root,
+            timeout=args.timeout, vuln_scan=args.vuln_scan, wpscan_api_token=args.wpscan_api_token,
+        )
     _print_stage(stage9)
 
-    stage10 = osint.run_stage10(target, args.company_name, root, timeout=args.timeout)
-    _print_stage(stage10)
-
-    findings = grading.run_stage11(root, vuln_scan=args.vuln_scan)
-    print(f"\n[*] Stage 11 — Grading / Attack Vector Scoring")
+    with progress.stage("Stage 10 — grading / attack-vector scoring"):
+        stage10 = grading.run_stage10(root, vuln_scan=args.vuln_scan)
+    findings = stage10
+    print(f"\n[*] Stage 10 — Grading / Attack Vector Scoring")
     counts: dict[str, int] = {}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
@@ -181,8 +195,11 @@ def run_pipeline(target: str, root: Path, args) -> None:
     for f in findings[:5]:
         print(f"       [{f.severity.upper()}] {f.title} ({f.asset})")
 
-    report_path = render_report_v2(root, target, root / "report.html", vuln_scan=args.vuln_scan)
-    print(f"\n[+] Stage 12 — Report written to {report_path}")
+    with progress.stage("Stage 11 — report generation"):
+        report_path = render_report_v2(root, target, root / "report.html", vuln_scan=args.vuln_scan)
+
+    print(f"\n[+] Stage 11 — Report written to {report_path}")
+    print(f"[+] Pipeline complete: {progress.summary()}")
 
 
 def main():
@@ -191,8 +208,8 @@ def main():
     parser = argparse.ArgumentParser(
         prog="undertow",
         description="Recon automation for authorized external pentest engagements. "
-        "Orchestrates a 12-stage pipeline (subdomain enum -> alive-host probe -> hard "
-        "scope gate -> ports/web/JS/vuln checks -> OSINT -> graded HTML report).",
+        "Orchestrates an 11-stage pipeline (subdomain enum -> alive-host probe -> hard "
+        "scope gate -> ports/web/JS/vuln checks -> grading -> graded HTML report).",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -202,7 +219,7 @@ def main():
         "-C", "--client-name", metavar="NAME",
         help="client/brand name. Drives the auto-created engagement folder name "
         "(\"{client_name}_{YYYYMMDD}\", e.g. Acme_Corp_20261001) and is the default "
-        "for --cloud-keyword/--company-name if those aren't given separately. "
+        "for --cloud-keyword if that isn't given separately. "
         "Falls back to the target domain for folder naming if not given.",
     )
 
@@ -234,7 +251,7 @@ def main():
     stage5_group = parser.add_argument_group("stage 5 — web/URL/param discovery")
     stage5_group.add_argument(
         "--ffuf-wordlist", metavar="PATH",
-        help="content-discovery wordlist (default: seclists' Discovery/Web-Content/common.txt)",
+        help="content-discovery wordlist (default: bundled wordlists/wordlist.txt, ~4900 entries)",
     )
 
     stage6_group = parser.add_argument_group("stage 6 — JS analysis")
@@ -261,14 +278,6 @@ def main():
         "--wpscan-api-token", metavar="TOKEN",
         help="WPScan vulnerability-DB API token (avoids rate-limiting on -e vp,u). Prefer "
         "WPSCAN_API_TOKEN in .undertow.config (see --config) over passing it here",
-    )
-
-    stage10_group = parser.add_argument_group("stage 10 — OSINT / email gathering")
-    stage10_group.add_argument(
-        "--company-name", metavar="NAME",
-        help="company name for crosslinked/bridgekeeper LinkedIn-style enumeration. "
-        "Defaults to --client-name if not given separately; never guessed from the domain, "
-        "skipped entirely if neither is given (metagoofil still runs on its own)",
     )
 
     general_group = parser.add_argument_group("general")
@@ -299,6 +308,8 @@ def main():
         print("[*] Stage 0: checking required tools")
         status = toolcheck.check_tools(CHECKED_TOOLS, auto_install=args.install)
         toolcheck.print_status(status)
+        print("[*] Stage 0: python checks")
+        toolcheck.ensure_python_deps(check_only=not args.install)
         return
 
     if not args.target:
@@ -309,12 +320,15 @@ def main():
 
     if args.cloud_keyword is None:
         args.cloud_keyword = args.client_name
-    if args.company_name is None:
-        args.company_name = args.client_name
 
     folder_name = f"{args.client_name}_{datetime.now().strftime('%Y%m%d')}" if args.client_name else args.target
     root = setup.create_engagement(folder_name)
     print(f"[+] Engagement directory ready at {root.resolve()}")
+
+    print("[*] Stage 0: python checks")
+    if not toolcheck.ensure_python_deps():
+        print("[!] Fix the Python dependencies above and re-run — nothing was scanned.")
+        return
 
     _apply_scope_inputs(root, args)
 

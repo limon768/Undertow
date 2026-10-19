@@ -20,12 +20,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 from . import runner
 from .runner import StageResult, ToolResult
 
-DEFAULT_FFUF_WORDLIST = Path("/usr/share/seclists/Discovery/Web-Content/common.txt")
+# Bundled Stage 5 wordlist: common web-path baseline merged with a curated
+# quick-hit canary list (~300 high-signal misconfig/endpoint paths), deduped.
+# Falls back to a system content-discovery wordlist if the bundled file is missing.
+_BUNDLED_FFUF_WORDLIST = Path(__file__).parent.parent / "wordlists" / "wordlist.txt"
+_DEFAULT_FFUF_FALLBACK = Path("/usr/share/seclists/Discovery/Web-Content/common.txt")
+DEFAULT_FFUF_WORDLIST = _BUNDLED_FFUF_WORDLIST if _BUNDLED_FFUF_WORDLIST.exists() else _DEFAULT_FFUF_FALLBACK
 GF_CATEGORIES = ("sqli", "xss", "lfi", "ssrf", "redirect", "idor", "rce", "ssti", "debug_logic")
 
 
@@ -75,14 +81,52 @@ def _run_gau(inscope_file: Path, outfile: Path, timeout: int, engagement_root: P
 
 # -------------------------------------------------------------------- params
 
-def _run_arjun(urls_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(url.strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _inscope_urls(urls_file: Path, inscope_domain_file: Path, out: Path) -> Path:
+    """Filter the harvested URL list down to in-scope hostnames only.
+
+    katana/gau legitimately return third-party links seen on customer pages
+    (fonts.googleapis.com, adobe.com, social embeds ...) — arjun then actively
+    probes them, which is out-of-scope traffic AND crashes arjun's stability
+    probe when the first entry is unreachable. Match rule: exact host or a
+    subdomain of any in-scope name. Keeps urls.txt complete; writes the
+    filtered copy arjun runs from as a hidden derived file.
+    """
+    inscope = [h.strip().lower() for h in runner.read_lines(inscope_domain_file) if h.strip()]
+
+    def allowed(host: str) -> bool:
+        if not host:
+            return False
+        if host in inscope:
+            return True
+        return any(host.endswith("." + d) for d in inscope if d and not d.startswith("."))
+
+    kept = []
+    for line in runner.read_lines(urls_file):
+        if _url_host(line) and urllib.parse.urlparse(line.strip()).scheme in ("http", "https") \
+                and allowed(_url_host(line)):
+            kept.append(line.strip())
+    out.write_text("\n".join(sorted(set(kept))) + ("\n" if kept else ""), encoding="utf-8")
+    return out
+
+
+def _run_arjun(urls_file: Path, inscope_domain_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
     if not runner.have("arjun"):
         return ToolResult(tool="arjun", ran=False, error="not installed (pipx install arjun)")
+    filtered = _inscope_urls(urls_file, inscope_domain_file, outfile.parent / ".arjun_urls_inscope.txt")
+    if not filtered.exists() or not runner.read_lines(filtered):
+        return ToolResult(tool="arjun", ran=False, error="no in-scope URLs harvested by Stage 5 — arjun skipped")
     timeout = runner.effective_timeout("arjun", timeout)
     json_tmp = outfile.parent / ".arjun_native.json"
     try:
         proc = subprocess.run(
-            ["arjun", "-i", str(urls_file), "-oJ", str(json_tmp), "-t", "5"],
+            ["arjun", "-i", str(filtered), "-oJ", str(json_tmp), "-t", "5"],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -94,7 +138,14 @@ def _run_arjun(urls_file: Path, outfile: Path, timeout: int, engagement_root: Pa
 
     runner.save_raw(engagement_root, outfile.name, proc.stdout, proc.stderr)
     if not json_tmp.exists():
-        return ToolResult(tool="arjun", ran=True, returncode=proc.returncode, error=(proc.stderr or "no output").strip()[:200])
+        err = (proc.stderr or "no output").strip()
+        if "Traceback" in err:
+            # Show the actual exception line, not the traceback header — the
+            # full trace is in RAW/raw_arjun.txt.
+            last = err.splitlines()[-1].strip()
+            return ToolResult(tool="arjun", ran=True, returncode=proc.returncode,
+                              error=f"arjun crash — {last[:180]} (full trace in RAW/raw_arjun.txt)")
+        return ToolResult(tool="arjun", ran=True, returncode=proc.returncode, error=err[:200])
 
     try:
         data = json.loads(json_tmp.read_text())
@@ -285,7 +336,7 @@ def run_stage5(
     urls_file = runner.merge_dedupe(url_sources, loot_dir / "urls.txt")
     stage.outputs["urls"] = urls_file
 
-    stage.add(_run_arjun(urls_file, loot_dir / "arjun.txt", timeout, engagement_root))
+    stage.add(_run_arjun(urls_file, inscope_domain_file, loot_dir / "arjun.txt", timeout, engagement_root))
 
     for r in _run_ffuf(hosts, dirbrute_dir, ffuf_wordlist, timeout, engagement_root):
         stage.add(r)

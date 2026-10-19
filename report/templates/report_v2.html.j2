@@ -172,13 +172,6 @@
     font-family: inherit; font-size: 11.5px; padding: 5px 10px; border-radius: 6px;
     border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary); cursor: pointer;
   }
-  .email-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .email-toolbar button {
-    font-family: inherit; font-size: 11.5px; padding: 5px 10px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary); cursor: pointer;
-  }
-  .email-toolbar button:hover { color: var(--text-primary); border-color: var(--text-secondary); }
-  .copy-msg { font-size: 11.5px; color: var(--status-good); }
 </style>
 </head>
 <body>
@@ -408,6 +401,18 @@
         </table>
         {% else %}<div class="empty">Stage 5 not run this engagement.</div>{% endif %}
         <div class="scope-note">These are pattern-matched candidates (parameter names that <em>look</em> exploitable), not confirmed vulnerabilities — this tool never auto-exploits. Verify each manually before reporting.</div>
+        {% if recon.ssti_hint %}<div class="scope-note"><strong>SSTI verification playbook</strong> — {{ recon.ssti_hint }}</div>{% endif %}
+        {% if recon.focus_areas %}
+        <div class="scope-note"><strong>Per-stack focus areas</strong> (priorities from known attack-surface knowledge, manual tier):
+          <ul>
+          {% for fa in recon.focus_areas %}
+            <li><strong>{{ fa.label }}</strong> — {{ fa.hosts | join(", ") }}:
+              {% for cls, level in fa.top %}{{ cls | lower }} ({{ level }}){% if not loop.last %}, {% endif %}{% endfor %}.
+              Full priority list: <code>Loot/manual_test_plan.txt</code></li>
+          {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
       </div>
     </details>
 
@@ -476,6 +481,13 @@
         </table>
         {% else %}<div class="empty">No ssh-audit/git-exposure data available.</div>{% endif %}
 
+        <h3 style="margin-top:20px">Serialization / JWT cookie fingerprints</h3>
+        {% if recon.deser_rows %}
+        <table><thead><tr><th>Tool</th><th>Target</th><th>Result</th><th>Raw output</th></tr></thead>
+        <tbody>{% for r in recon.deser_rows %}<tr><td>{{ r.tool }}</td><td><code>{{ r.target }}</code></td><td>{{ r.result }}</td><td><code>{{ r.raw_file }}</code></td></tr>{% endfor %}</tbody>
+        </table>
+        {% else %}<div class="empty">No serialization/JWT cookie patterns found.</div>{% endif %}
+
         <h3 style="margin-top:20px">Not run this engagement (opt-in, gated)</h3>
         {% if recon.not_run %}
         <table><thead><tr><th>Tool</th><th>Note</th></tr></thead>
@@ -494,7 +506,9 @@
         <tbody>{% for c in recon.cloud_rows %}<tr><td>{{ c.provider }}</td><td><code>{{ c.resource }}</code></td>
           <td><span class="status-badge {{ 'high' if 'PUBLIC' in c.status else 'low' }}">{{ c.status }}</span></td></tr>{% endfor %}</tbody>
         </table>
-        {% else %}<div class="empty">Stage 8 not run, or no cloud assets found this engagement.</div>{% endif %}
+        {% elif recon.cloud_status == 'partial' %}<div class="empty">Stage 8 ran but did not complete cleanly (timeout or error) — <strong>results inconclusive</strong>, check <code>RAW/cloud_assets.txt</code> for the raw output and re-run with a longer <code>--timeout</code> if needed.</div>
+        {% elif recon.cloud_status == 'clean' %}<div class="empty">Stage 8 ran to completion: <strong>no public cloud assets found</strong> — keyword-enumerated AWS/Azure/GCP buckets came back with zero externally-published hits (<code>MISC/cloud_assets.txt</code> is in the per-stage file list below). Note this covers only bucket names guessable from the keyword; a bucket cloud_enum can't guess isn't enumerable from the outside.</div>
+        {% else %}<div class="empty">Stage 8 did <strong>not</strong> run this engagement — cloud_enum needs an explicit company/brand keyword (<code>-C</code>/<code>--cloud-keyword</code>; it is never guessed from the domain), was skipped without one, or cloud_enum is not installed.</div>{% endif %}
       </div>
     </details>
 
@@ -512,21 +526,6 @@
         {% endfor %}
         </div>
         {% else %}<div class="empty">Stage 7 not run this engagement.</div>{% endif %}
-      </div>
-    </details>
-
-    <details class="panel">
-      <summary><h2>OSINT / email gathering</h2><span class="chevron">▶</span></summary>
-      <div class="panel-body">
-        {% if recon.emails %}
-        <div class="email-toolbar">
-          <button id="copy-emails" type="button">Copy all emails</button>
-          <span id="copy-emails-msg" class="copy-msg"></span>
-        </div>
-        <table><thead><tr><th>Email</th><th>Source</th></tr></thead>
-        <tbody>{% for e in recon.emails %}<tr><td><code class="email-cell">{{ e.email }}</code></td><td>{{ e.source }}</td></tr>{% endfor %}</tbody>
-        </table>
-        {% else %}<div class="empty">Stage 10 not run, or no emails found this engagement.</div>{% endif %}
       </div>
     </details>
 
@@ -612,38 +611,8 @@
     });
   }
 
-  var copyEmailsBtn = document.getElementById('copy-emails');
-  if (copyEmailsBtn) {
-    copyEmailsBtn.addEventListener('click', function() {
-      var emails = Array.prototype.map.call(
-        document.querySelectorAll('#page-recon .email-cell'),
-        function(el) { return el.textContent.trim(); }
-      );
-      var text = emails.join('\n');
-      var msg = document.getElementById('copy-emails-msg');
-      function done() {
-        if (msg) {
-          msg.textContent = 'Copied ' + emails.length + ' email(s) to clipboard';
-          setTimeout(function() { msg.textContent = ''; }, 2500);
-        }
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done);
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); } catch (e) {}
-        document.body.removeChild(ta);
-        done();
-      }
-    });
-  }
 })();
+</script>
 </script>
 </body>
 </html>

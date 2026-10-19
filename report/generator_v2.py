@@ -1,18 +1,15 @@
-"""Stage 12 — Report Generation for UNDERTOW.
+"""Stage 11 — Report Generation for UNDERTOW.
 
-Renders the tabbed design agreed in output/example_report_v2.html (Dashboard /
-Attack Vectors / Leaked & Sensitive Data / Recon Detail) as a single
+Renders the tabbed design (Dashboard / Attack Vectors / Leaked & Sensitive
+Data / Recon Detail) as a single
 self-contained HTML file — no server, no external CDN, must open standalone
-for client delivery. Consumes Stage 11's attack_vectors.json as the Attack
+for client delivery. Consumes Stage 10's attack_vectors.json as the Attack
 Vectors tab's primary data source (absolute rule 7: that ranking, not raw
 counts, is the report's primary view).
 
-Known, deliberate omission: the mock report also had DNS-records and WHOIS
-panels. Those come from modules/dns_info.py and modules/whois_info.py, which
-are the OLD generic pipeline CLAUDE.md says is being replaced and which Stage
-1-11's real pipeline never calls — there's no real Stage producing that data,
-so this generator doesn't fabricate empty panels for it. Flagged, not silently
-dropped.
+Known, deliberate omission: DNS-records and WHOIS panels are *not* rendered.
+No pipeline stage produces that data, so this generator doesn't fabricate
+empty panels for it. Flagged, not silently dropped.
 """
 from __future__ import annotations
 
@@ -25,7 +22,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from modules import runner
+from modules import knowledge, runner
 from modules.grading import VTYPE_LABELS
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -180,6 +177,30 @@ def _vuln_candidates(root: Path) -> list[dict]:
     return rows
 
 
+# SSTI engine-confirmation matrix relocated to modules/knowledge.py; the
+# assignment keeps this module's internal name.
+_SSTI_ENGINE_HINTS = knowledge.SSTI_ENGINE_HINTS
+
+
+def _ssti_hint(root: Path) -> str:
+    engines = []
+    for line in runner.read_lines(root / "subdomain" / "framework_map.txt"):
+        if " -> " not in line:
+            continue
+        fp = line.partition(" -> ")[2].lower()
+        for marker, engine in _SSTI_ENGINE_HINTS:
+            if marker in fp and engine not in engines:
+                engines.append(engine)
+    hint = ("Universal detection polyglot: ${{<%[%'\"}}%\\ — distinctive errors per engine. "
+            "Confirm before assuming RCE: {{7*7}}=49 → Jinja2/Twig/Nunjucks (Jinja2 only: {{7*'7'}}=7777777; "
+            "Twig: 49); ${7*7}=49 → FreeMarker/Velocity/Thymeleaf/SpEL; <%= 7*7 %> → ERB/EJS; "
+            "#{7*7}=49 → Pug/Slim; @(7*7)=49 → Razor (runtime-compile only).")
+    if engines:
+        hint += " Engines fingerprinted this engagement: " + ", ".join(engines) + "."
+    return hint
+
+
+
 def _wpscan_rows(root: Path) -> list[dict]:
     rows = []
     wpdir = root / "wpscan"
@@ -264,6 +285,15 @@ def _sshgit_rows(root: Path) -> list[dict]:
     return rows
 
 
+def _deser_rows(root: Path) -> list[dict]:
+    rows = []
+    for line in runner.read_lines(root / "MISC" / "deser_cookies.txt"):
+        if " -> " in line:
+            cookie, result = line.split(" -> ", 1)
+            rows.append({"tool": "Deserialization/JWT cookie fingerprint", "target": cookie, "result": result, "raw_file": "MISC/deser_cookies.txt"})
+    return rows
+
+
 def _not_run(root: Path, vuln_scan: bool) -> list[dict]:
     if vuln_scan:
         return []
@@ -280,6 +310,24 @@ def _cloud_rows(root: Path) -> list[dict]:
         if len(parts) == 3:
             rows.append({"provider": parts[0], "resource": parts[1], "status": parts[2]})
     return rows
+
+
+def _cloud_status(root: Path) -> str:
+    """Definitive Stage 8 verdict for the report — 'not run' vs 'ran clean'.
+
+    cloud_assets.py always writes MISC/cloud_assets.txt when cloud_enum
+    completes, even with zero hits, so the file's existence is the ran/not-ran
+    discriminator. A timeout/error path bails before the MISC file is written
+    but after save_raw() — so RAW/cloud_assets.txt existing without the MISC
+    file means the stage ran and failed to finish. Anything else is 'not run'
+    (no --cloud-keyword given, cloud_enum not installed, or the stage absent
+    from an older engagement run).
+    """
+    if (root / "MISC" / "cloud_assets.txt").exists():
+        return "clean"
+    if (root / "RAW" / "cloud_assets.txt").exists():
+        return "partial"
+    return "not_run"
 
 
 def _screenshots(root: Path, max_images: int = 40) -> list[dict]:
@@ -302,38 +350,47 @@ def _screenshots(root: Path, max_images: int = 40) -> list[dict]:
     return rows
 
 
-def _emails(root: Path) -> list[dict]:
-    email_dir = root / "email"
-    if not email_dir.exists():
-        return []
-    source_files = {
-        "metagoofil.txt": "metagoofil (document metadata)",
-        "crosslinked.txt": "crosslinked (LinkedIn)",
-        "bridgekeeper.txt": "bridgekeeper",
-    }
-    email_source: dict[str, str] = {}
-    for fname, label in source_files.items():
-        for e in runner.read_lines(email_dir / fname):
-            email_source.setdefault(e, label)
-    rows = []
-    for e in runner.read_lines(email_dir / "All_Emails.txt"):
-        rows.append({"email": e, "source": email_source.get(e, "merged source")})
-    return rows
-
-
 FILE_LIST_TEMPLATE = """
-Stage 1 — <code>subdomain/subscraper.txt</code> <code>amass_passive.txt</code> <code>subfinder.txt</code> <code>urlscan_subs.txt</code> <code>github_subs.txt</code> → <code>all_passive_domain.txt</code> · <code>amass_active.txt</code> <code>reverse_dns.txt</code> <code>bruteforce_domain.txt</code> → <code>all_activeScan_domain.txt</code> → <code>all_domain.txt</code><br>
-Stage 2 — <code>subdomain/alive_domain.txt</code> <code>login_endpoints.txt</code><br>
+Stage 1 — <code>subdomain/subscraper.txt</code> <code>subfinder.txt</code> <code>urlscan_subs.txt</code> <code>github_subs.txt</code> → <code>all_passive_domain.txt</code> · <code>reverse_dns.txt</code> <code>bruteforce_domain.txt</code> → <code>all_activeScan_domain.txt</code> → <code>all_domain.txt</code><br>
+Stage 2 — <code>subdomain/alive_domain.txt</code> <code>login_endpoints.txt</code> <code>framework_map.txt</code><br>
 Stage 3 — <code>subdomain/INSCOPE_domain.txt</code> <code>INSCOPE_subdomain_ip.txt</code> <code>OUT_OF_SCOPE_domain.txt</code><br>
 Stage 4 — <code>nmap/naabu.txt</code> <code>nmap.txt</code> <code>smap.txt</code> <code>shodan.txt</code><br>
 Stage 5 — <code>Loot/katana.txt</code> <code>Loot/gau.txt</code> <code>Loot/arjun.txt</code> <code>Loot/cariddi.txt</code> <code>dirbrute/ffuf_&lt;host&gt;.txt</code> <code>subdomain/nowaf_subs.txt</code> <code>403_subs.txt</code> · triage: <code>Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,debug_logic}.txt</code><br>
 Stage 6 — <code>JS/js_active.txt</code> <code>js_passive.txt</code> <code>all_js.txt</code> <code>js_live.txt</code> <code>jsleak.txt</code> <code>trufflehog.txt</code> <code>sourcemaps.txt</code> <code>recovered_src/</code> <code>beautified/</code> <code>semgrep.txt</code> (opt-in)<br>
 Stage 7 — <code>subdomain/eyewitness/</code> <code>nmap/eyewitness/</code><br>
 Stage 8 — <code>MISC/cloud_assets.txt</code> <code>MISC/s3_listing_&lt;bucket&gt;.txt</code><br>
+Stage 9 — <code>MISC/*</code> service checks (wpscan/, sslscan.txt, testssl.txt, ssh-audit.txt, ike-scan.txt, subzy.txt, socialhunter.txt, git_exposure.txt, <code>deser_cookies.txt</code>, clickjack_poc.html, opt-in nuclei.txt, nikto_&lt;host&gt;.txt)<br>
 Stage 9 — <code>wpscan/&lt;host&gt;.txt</code> <code>MISC/sslscan.txt</code> <code>MISC/testssl.txt</code> <code>MISC/ssh-audit.txt</code> <code>MISC/ike-scan.txt</code> <code>MISC/subzy.txt</code> <code>MISC/socialhunter.txt</code> <code>MISC/clickjack_poc.html</code> <code>MISC/git_exposure.txt</code> <code>MISC/nuclei.txt</code> <code>MISC/nikto_&lt;host&gt;.txt</code> (nuclei/nikto only when <code>--vuln-scan</code> is passed)<br>
-Stage 10 — <code>email/metagoofil.txt</code> <code>crosslinked.txt</code> <code>bridgekeeper.txt</code> → <code>All_Emails.txt</code><br>
-Stage 11 — <code>attack_vectors.json</code> <code>attack_vectors.txt</code>
+Stage 10 — <code>attack_vectors.json</code> <code>attack_vectors.txt</code>
 """
+
+
+def _focus_areas(root: Path) -> list[dict]:
+    """Per-stack manual-testing priorities for the Recon Detail tab, derived
+    from knowledge.FRAMEWORK_PROFILES and Stage 2's framework_map.txt."""
+    hosts_by_key: dict[str, list[str]] = {}
+    for line in runner.read_lines(root / "subdomain" / "framework_map.txt"):
+        if " -> " not in line:
+            continue
+        host, _, fingerprint = line.partition(" -> ")
+        for profile in knowledge.match_profiles(fingerprint):
+            hosts_by_key.setdefault(profile.key, []).append(host.strip())
+        # tech-detect/whatweb name matches (key appears in the fingerprint text)
+        lw = fingerprint.lower()
+        for profile in knowledge.FRAMEWORK_PROFILES.values():
+            if profile.key in lw or profile.label.split()[0].lower() in lw:
+                hosts_by_key.setdefault(profile.key, []).append(host.strip())
+    panels = []
+    for key in sorted(hosts_by_key):
+        profile = knowledge.FRAMEWORK_PROFILES[key]
+        classes = knowledge.priority_classes(profile)
+        top = [(knowledge.BUG_CLASS_LABELS[c], l) for c, l, _ in classes[:4]]
+        panels.append({
+            "label": profile.label,
+            "hosts": sorted(set(hosts_by_key[key])),
+            "top": top,
+        })
+    return panels
 
 
 def _recon_detail(root: Path, vuln_scan: bool) -> dict:
@@ -344,6 +401,9 @@ def _recon_detail(root: Path, vuln_scan: bool) -> dict:
         "port_hosts": _port_hosts(root),
         "js_endpoints": _js_endpoints(root),
         "vuln_candidates": _vuln_candidates(root),
+        "ssti_hint": _ssti_hint(root),
+        "focus_areas": _focus_areas(root),
+        "deser_rows": _deser_rows(root),
         "wpscan_rows": _wpscan_rows(root),
         "ssl_rows": _ssl_rows(root),
         "ike_rows": _ike_rows(root),
@@ -353,8 +413,8 @@ def _recon_detail(root: Path, vuln_scan: bool) -> dict:
         "sshgit_rows": _sshgit_rows(root),
         "not_run": _not_run(root, vuln_scan),
         "cloud_rows": _cloud_rows(root),
+        "cloud_status": _cloud_status(root),
         "screenshots": _screenshots(root),
-        "emails": _emails(root),
         "file_list_html": FILE_LIST_TEMPLATE,
     }
 

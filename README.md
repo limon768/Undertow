@@ -16,61 +16,64 @@
 
 > [!WARNING]
 > **For use only against targets you are explicitly authorized to test.** This tool
-> orchestrates active scanning, OSINT scraping, and vulnerability probing against
+> orchestrates active scanning and vulnerability probing against
 > real external infrastructure. Running it against anything without a signed
 > engagement/authorization in place is unauthorized access.
 
 ## What this is
 
-UNDERTOW is a 12-stage recon pipeline that mirrors a real manual pentest
-methodology. It orchestrates ~35 external CLI tools via `subprocess`, enforces a
+UNDERTOW is an 11-stage recon pipeline that mirrors a real manual pentest
+methodology. It orchestrates ~33 external CLI tools via `subprocess`, enforces a
 hard client-provided scope gate before anything active happens, grades every
 finding it produces, and renders a single self-contained HTML report suitable
 for client delivery.
 
 ```
 subdomain enum ──▶ alive-host probe ──▶ SCOPE GATE ──▶ ports / web / JS / screenshots
-                                             │          / cloud / service checks / OSINT
+                                             │          / cloud / service checks
                                              │                      │
                                      (hard boundary)                ▼
                                              │              grading (severity +
                                              └──────────▶   ranking) ──▶ report.html
 ```
 
-## The 12 stages
+## The 11 stages
 
 | # | Stage | What it does | Key tools |
 |---|-------|---------------|-----------|
-| 0 | Tool check | Verifies (and optionally installs) every external tool the pipeline needs | `--check-tools --install` |
-| 1 | Subdomain enumeration | Passive (cert transparency, archives) + active (brute-force, reverse DNS) discovery | subscraper, amass, subfinder, urlscan.io, dnsx |
-| 2 | Alive host discovery | HTTP/HTTPS probe across an expanded port list | httpx |
+| 0 | Tool check | Verifies (and optionally installs) every external tool the pipeline needs; import-checks and auto-installs the repo's own Python deps (`requirements.txt`) | `--check-tools --install` |
+| 1 | Subdomain enumeration | Passive (cert transparency, archives) + active (brute-force, reverse DNS) discovery | subscraper, subfinder, urlscan.io, dnsx |
+| 2 | Alive host discovery | HTTP/HTTPS probe across an expanded port list (+ framework fingerprint: tech-detect + passive `whatweb -a 1` + signature profiles → `framework_map.txt` for Stage 10) | httpx, whatweb |
 | 3 | **Scope gate** (hard boundary) | IP/CIDR + FQDN-suffix match, minus explicit exclusions — everything downstream reads only this output | native, `ipaddress`-based |
 | 4 | Port scan | Targeted port list (no `-p-` sweep) + passive Shodan/InternetDB | naabu, nmap, smap, Shodan |
-| 5 | Web/URL/param discovery | Crawl + archive + param discovery + content bruteforce + `gf` vuln-candidate triage | katana, gau, arjun, ffuf, cariddi, gf |
+| 5 | Web/URL/param discovery | Crawl + archive + param discovery + content bruteforce + `gf` vuln-candidate triage; arjun only gets URLs on in-scope hostnames (third-party links scraped off customer pages are never probed) | katana, gau, arjun, ffuf, cariddi, gf |
 | 6 | JS analysis | JSRecon methodology — live JS → secrets/links → verified-live check. Automatically recovers source maps and beautifies what's left minified | katana, gau, httpx, jsleak, trufflehog, (opt-in: semgrep) |
 | 7 | Screenshots | EyeWitness over in-scope hosts + Stage 4's discovered HTTP(S) services | eyewitness |
 | 8 | Cloud assets | Brand-keyword bucket/container enumeration, public buckets auto-listed | cloud_enum |
-| 9 | Service/vuln checks | WordPress, TLS, SSH, IKE, subdomain takeover, social-link rot, git exposure, clickjack — run last, in-scope only | wpscan, sslscan, testssl.sh, ssh-audit, ike-scan, subzy, socialhunter, (opt-in: nuclei, nikto) |
-| 10 | OSINT / email gathering | Document metadata + search-engine employee-name scraping | metagoofil, crosslinked, bridgekeeper |
-| 11 | **Grading** (core deliverable) | Every finding gets Critical/High/Medium/Low/Info + a one-line rationale, ranked most-likely-vulnerable → least-likely | native |
-| 12 | Report generation | Single self-contained `report.html` — Dashboard / Attack Vectors / Leaked & Sensitive Data / Recon Detail | native (Jinja2) |
+| 9 | Service/vuln checks | WordPress, TLS, SSH, IKE, subdomain takeover, social-link rot, git exposure, deser/JWT cookie fingerprints, clickjack — run last, in-scope only | wpscan, sslscan, testssl.sh, ssh-audit, ike-scan, subzy, socialhunter, (opt-in: nuclei, nikto) |
+| 10 | **Grading** (core deliverable) | Every finding gets Critical/High/Medium/Low/Info + a one-line rationale, ranked most-likely-vulnerable → least-likely; content-discovery hits graded against a dangerous-leak manifest with framework-aware severity (e.g. `.env` on Laravel = critical/APP_KEY-class); detected stacks also get a priority-ordered manual test plan (`Loot/manual_test_plan.txt`) | native |
+| 11 | Report generation | Single self-contained `report.html` — Dashboard / Attack Vectors / Leaked & Sensitive Data / Recon Detail | native (Jinja2) |
 
 Full spec with every tool choice's reasoning: [`docs/workflow_v2.html`](docs/workflow_v2.html).
 
 ## Installation
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/limon768/Undertow.git
 cd undertow
-pip3 install -r requirements.txt
 python3 undertow.py --check-tools --install
 ```
 
-`--check-tools` reports every tool's status (`OK` / `MISSING` / `MANUAL`); `--install`
-auto-installs what it can (apt/go/pipx, or clones+venvs the handful of lightweight
-Python OSINT scripts that aren't packaged anywhere). A few tools have no installer
-(e.g. `testssl.sh`, and the `shodan` CLI needs `shodan init <api-key>` run once by
-hand) — those are flagged `MANUAL`/`MISSING` with a note on what to do.
+The repo's Python dependencies (`requirements.txt`) don't need a separate install
+step — every run import-checks them and pip-installs anything missing automatically
+(with a PEP 668 `--break-system-packages` fallback on Kali/Fedora if the system
+interpreter is externally managed).
+
+`--check-tools` reports every external tool's status (`OK` / `MISSING` / `MANUAL`);
+`--install` auto-installs what it can (apt/go/pipx, or clones+venvs the handful of
+lightweight Python tools that aren't packaged anywhere). One tool has no
+unattended installer (the `shodan` CLI needs `shodan init <api-key>` run once by
+hand) — it is flagged `MANUAL` with a note on what to do.
 
 ## Quick start
 
@@ -89,6 +92,35 @@ flag reference (organized by stage, with worked examples in the epilog).
 **At least one of `-S` / `-WS` / `-MD` is required** — the tool refuses to run
 without scope to gate on. Multiple may be combined (unioned).
 
+### Everything on — every check enabled
+
+The pipeline's core stages (ports, web/URL/param discovery, JS, screenshots,
+cloud, service checks) are always on. Three checks are opt-in because they're
+slower, louder, or cost credits — pass all of them for a max-coverage run:
+
+```bash
+# Max coverage: all opt-in checks enabled (slow + loud — opt-in for a reason)
+python3 undertow.py example.com \
+  -S scope.txt -WS web_scope.txt -OS out-of-scope.txt \
+  -C "Acme Corp" \
+  --vuln-scan \
+  --js-semgrep \
+  --shodan-use-cli \
+  --wpscan-api-token "$WPSCAN_API_TOKEN"
+```
+
+- `--vuln-scan` — nuclei (Stage 6 credential-disclosure pass + Stage 9 CVE/DNS
+  templates) and nikto
+- `--js-semgrep` — semgrep scan over recovered/beautified JS
+- `--shodan-use-cli` — authenticated `shodan host` (needs `shodan init` once;
+  costs 1 query credit per in-scope IP)
+- `--wpscan-api-token` is optional but avoids WPScan rate-limits (also settable
+  via `WPSCAN_API_TOKEN` in `.undertow.config`)
+- Stage 8 (cloud_enum) runs as long as `-C` (or `--cloud-keyword`) is given
+
+For a one-time pre-flight verification that every external tool is installed:
+`python3 undertow.py --check-tools --install` (checks + installs, then exits).
+
 ## Scope model — the one hard rule
 
 A host is in-scope **only if** it matches `scope.txt` (IP/CIDR) or `web_scope.txt`
@@ -104,6 +136,13 @@ only from what the client/user provides. If you don't have scope files at all,
 a scope-expansion mechanism, just a convenience for a client that only gave you a
 domain name verbally.
 
+## Bundled wordlist
+
+Stage 5's content discovery ships with its own wordlist (`wordlists/wordlist.txt`):
+a curated merge of the common web-path baseline plus a quick-hit canary list
+(high-signal config-leak/debug-panel paths), case-insensitively deduped — 4,910
+entries. `--ffuf-wordlist <path>` overrides it.
+
 ## Engagement folder layout
 
 Running against a target auto-creates the engagement directory and populates it in
@@ -115,21 +154,43 @@ domain.
 Acme_Corp_20261001/
 ├── scope.txt, web_scope.txt, out-of-scope.txt, Note.txt   (your scope inputs)
 ├── subdomain/      INSCOPE_domain.txt, INSCOPE_subdomain_ip.txt,
-│                   OUT_OF_SCOPE_domain.txt, alive_domain.txt, eyewitness/, ...
+│                   OUT_OF_SCOPE_domain.txt, alive_domain.txt,
+│                   framework_map.txt, whatweb_frameworks.txt, eyewitness/, ...
 ├── nmap/           naabu.txt, nmap.txt, smap.txt, shodan.txt, eyewitness/
-├── Loot/           katana.txt, gau.txt, arjun.txt, cariddi.txt, vuln_candidates/
+├── Loot/           katana.txt, gau.txt, arjun.txt, cariddi.txt,
+│                   manual_test_plan.txt, vuln_candidates/
 ├── dirbrute/       ffuf_<host>.txt
 ├── JS/             jsleak.txt, trufflehog.txt, recovered_src/, beautified/, ...
-├── MISC/           cloud_assets.txt, sslscan.txt, ike-scan.txt, subzy.txt, ...
+├── MISC/           cloud_assets.txt, sslscan.txt, ike-scan.txt, subzy.txt,
+│                   deser_cookies.txt, git_exposure.txt, ...
 ├── wpscan/         <host>.txt
-├── email/          All_Emails.txt + one file per OSINT source
-├── attack_vectors.json / attack_vectors.txt   (Stage 11 — the ranked findings)
-└── report.html     (Stage 12 — the client deliverable, open this one)
+├── attack_vectors.json / attack_vectors.txt   (Stage 10 — the ranked findings)
+└── report.html     (Stage 11 — the client deliverable, open this one)
 ```
 
 **Rule 1, absolute:** one named output file per tool that actually runs. If a tool
 didn't run (missing, skipped, opt-in not set), there's no file for it — never an
 empty placeholder pretending it ran.
+
+## Baked-in framework knowledge
+
+Stage 2 fingerprinting is three-way merged: httpx tech-detect + a passive
+`whatweb -a 1` pass + UNDERTOW's own passive-signature profiles (cookie names,
+headers, body markers — one plain GET per alive host, pure Python). The merged
+`framework_map.txt` then drives three things:
+
+- **Grading severity** — the same leak grades differently per stack (`.env` on
+  Laravel = critical/APP_KEY-chain; on an unfingerprinted host = high).
+- **`Loot/manual_test_plan.txt`** — per detected stack, a priority-ordered
+  manual checklist (which bug classes are the frequent root cause on that stack,
+  which config paths and dev endpoints to check), written by Stage 10.
+- **The report's Recon Detail tab** — a per-host focus-areas panel linking to
+  the test plan.
+
+The knowledge lives entirely in `modules/knowledge.py` — 16 stack profiles plus
+the dangerous-path manifest, deserialization cookie fingerprints, and the SSTI
+engine matrix. It's part of the codebase: no runtime file reads, no network
+lookups, nothing to download or update separately.
 
 ## Opt-in / gated flags
 
@@ -149,8 +210,8 @@ embedded as base64) — no server, no external CDN, opens standalone in any brow
 for client delivery. Four tabs:
 
 - **Dashboard** — stat tiles, findings-by-severity and findings-by-vector-type bars, top 5 attack vectors
-- **Attack Vectors** — the full Stage 11 ranking, client-side filterable by severity and vuln-type
+- **Attack Vectors** — the full Stage 10 ranking, client-side filterable by severity and vuln-type
 - **Leaked & Sensitive Data** — every secret/credential/public-data-store finding, surfaced prominently rather than buried in raw tool output
-- **Recon Detail** — collapsible per-stage supporting evidence (scope gate, subdomains, ports, JS endpoints, WPScan, service checks, cloud assets, screenshots, OSINT emails)
+- **Recon Detail** — collapsible per-stage supporting evidence (scope gate, subdomains, ports, JS endpoints, WPScan, service checks, cloud assets, screenshots) plus the manual vuln-candidate checklist, an engine-aware SSTI verification playbook when `ssti.txt` has candidates, and per-stack focus areas from the framework profiles
 
 

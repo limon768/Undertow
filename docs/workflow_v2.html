@@ -194,7 +194,6 @@
       <div class="subtitle">1A · Passive sources (parallel)</div>
       <ul class="cmd-list">
         <li><span class="tool">subscraper</span> -m all → <code class="out">subscraper.txt</code> <span class="note">(covers crt.sh, AlienVault OTX, archive.org, VirusTotal, Censys, Shodan, Chaos, CertSpotter, BufferOver, DNSDumpster, BeVigil, RedHunt Labs — 12+ sources in one tool)</span></li>
-        <li><span class="tool">amass enum -passive</span> → <code class="out">amass_passive.txt</code></li>
         <li><span class="tool">subfinder</span> -all → <code class="out">subfinder.txt</code></li>
         <li><span class="tool">urlscan.io</span> API query → <code class="out">urlscan_subs.txt</code></li>
         <li><span class="tool">github-subdomains</span> <span class="tag optional">optional — needs GH token</span> → <code class="out">github_subs.txt</code></li>
@@ -205,8 +204,7 @@
     <div class="sub">
       <div class="subtitle">1B · Active / brute-force</div>
       <ul class="cmd-list">
-        <li><span class="tool">amass enum -active -norecursive</span> → <code class="out">amass_active.txt</code> <span class="note">(handles brute force + permutation + reverse sweep internally)</span></li>
-        <li><span class="tool">dnsx -ptr</span> over <code>scope.txt</code> CIDRs → <code class="out">reverse_dns.txt</code> <span class="note">(finds hostnames on client's own IP space — not covered by amass)</span></li>
+        <li><span class="tool">dnsx -ptr</span> over <code>scope.txt</code> CIDRs → <code class="out">reverse_dns.txt</code> <span class="note">(finds hostnames on client's own IP space)</span></li>
         <li><span class="tool">puredns + dnsgen</span> permutation <span class="tag optional">optional — only with --wordlist</span> → <code class="out">bruteforce_domain.txt</code></li>
       </ul>
       <div class="note">merge + dedupe → <code class="out">all_activeScan_domain.txt</code></div>
@@ -216,6 +214,7 @@
 
     <div class="dropped">
       <div class="title">Dropped from this stage (redundant or scope-expansion — opinion)</div>
+      <s>amass</s> — removed after repeated reliability/timeout problems; subscraper + subfinder + dnsx cover the same sources.<br>
       <s>standalone crt.sh curl call</s> — already inside SubScraper's crt.sh module (was being queried 3x).<br>
       <s>hakrevdns + prips reverse-DNS sweep</s> — same technique as dnsx -ptr, one tool is enough.<br>
       <s>ASN/BGP discovery (Hurricane Electric, asnmap, ARIN/RIPE)</s> — scope-<em>expansion</em>, not needed when the client hands you scope.txt directly.<br>
@@ -228,8 +227,10 @@
 
   <div class="stage">
     <h2>Stage 2 — Alive Host + IP Discovery <span class="tag passive">passive probe</span></h2>
-    <div class="note"><code>httpx -l all_domain.txt -p &lt;expanded port list&gt; -title -sc -ip</code> → <code class="out">alive_domain.txt</code></div>
+    <div class="note"><code>httpx -l all_domain.txt -p &lt;expanded port list&gt; -title -sc -ip -tech-detect</code> → <code class="out">alive_domain.txt</code></div>
     <div class="note">grep -i "login|admin" on titles → <code class="out">login_endpoints.txt</code> (metadata, not a separate stage)</div>
+    <div class="note">tech-detect + webserver fingerprint from the same httpx run → <code class="out">framework_map.txt</code> ("host → techs | server: X") — Stage 10 grades against it (e.g. .env on Laravel = critical, not generic high)</div>
+    <div class="note"><code>whatweb -a 1</code> (passive profile) over the same alive URLs → <code class="out">whatweb_frameworks.txt</code>, merged into <code class="out">framework_map.txt</code></div>
   </div>
   <div class="arrow">▼</div>
 
@@ -270,7 +271,7 @@
         <li><span class="tool">gau</span> (Wayback + CommonCrawl + OTX + urlscan, sole default) → <code class="out">Loot/gau.txt</code></li>
         <li>merge + dedupe → <code class="out">urls.txt</code></li>
         <li><span class="tool">arjun</span> (params, sole default) → <code class="out">Loot/arjun.txt</code> → <code class="out">params.txt</code></li>
-        <li><span class="tool">ffuf</span> (content discovery, sole default) → <code class="out">dirbrute/ffuf_&lt;host&gt;.txt</code></li>
+        <li><span class="tool">ffuf</span> (content discovery, sole default) → <code class="out">dirbrute/ffuf_&lt;host&gt;.txt</code> <span class="note">(bundled <code>wordlists/wordlist.txt</code>, common paths + quick-hit canary endpoints, merged + deduped)</span></li>
         <li><span class="tool">cariddi</span> → <code class="out">Loot/cariddi.txt</code></li>
         <li>WAF + 403 detection on httpx output → <code class="out">nowaf_subs.txt</code>, <code class="out">403_subs.txt</code></li>
       </ul>
@@ -336,6 +337,7 @@
       <li><span class="tool">subzy</span> (subdomain takeover check)</li>
       <li><span class="tool">socialhunter</span> (broken social links)</li>
       <li><span class="tool">clickjack PoC generation</span>, git exposure check (/.git/)</li>
+      <li><span class="tool">deser/JWT cookie fingerprint</span> <span class="note">(passive GET per host — Java/PHP/pickle/Marshal/BinaryFormatter/node-serialize markers + JWT alg:none → <code class="out">deser_cookies.txt</code>)</span></li>
       <li><span class="tool">nuclei</span> <span class="tag gated">opt-in --vuln-scan</span> (CVE + DNS templates, severity-filtered)</li>
       <li><span class="tool">nikto</span> <span class="tag gated">opt-in</span></li>
     </ul>
@@ -343,31 +345,23 @@
   </div>
   <div class="arrow">▼</div>
 
-  <div class="stage">
-    <h2>Stage 10 — OSINT / Email Gathering</h2>
-    <ul class="cmd-list">
-      <li><span class="tool">metagoofil, crosslinked, bridgekeeper</span></li>
-    </ul>
-    <div class="note">merge + dedupe → <code class="out">All_Emails.txt</code> — feeds your manual password-spray process (outside this tool)</div>
-  </div>
-  <div class="arrow">▼</div>
-
   <div class="stage grade">
-    <h2>Stage 11 — Grading / Attack Vector Scoring <span class="tag" style="background:rgba(217,181,79,0.2);color:var(--gold)">core deliverable</span></h2>
-    <div class="note">Takes every finding from Stages 4–10 (open ports, WPScan CVEs, JS secrets, exposed .git, weak TLS ciphers, subdomain takeovers, IKE aggressive mode, public cloud buckets, admin panels, missing WAF, etc.) and assigns a severity grade (Critical/High/Medium/Low/Info) + one-line rationale per finding.</div>
+    <h2>Stage 10 — Grading / Attack Vector Scoring <span class="tag" style="background:rgba(217,181,79,0.2);color:var(--gold)">core deliverable</span></h2>
+    <div class="note">Takes every finding from Stages 2–9 (open ports, WPScan CVEs, JS secrets, exposed .git, weak TLS ciphers, subdomain takeovers, IKE aggressive mode, public cloud buckets, admin panels, missing WAF, etc.) and assigns a severity grade (Critical/High/Medium/Low/Info) + one-line rationale per finding.</div>
+    <div class="note">Content-discovery hits are graded against a curated dangerous-leak manifest (config leaks, actuator/profiler/debug panels, CMS admin surfaces), with Stage 2's <code>framework_map.txt</code> biasing severity + rationale per framework (Laravel .env = critical/APP_KEY; Django settings.py = critical/SECRET_KEY...). Serialization/JWT cookie fingerprints from Stage 9 feed the same ranking. gf-pattern matches stay ungraded (rule 5), but the report's vuln-candidate panel now carries the SSTI engine-confirmation playbook for manual verification.</div>
     <div class="note">Sort order is explicit: <strong>most likely to be vulnerable → least likely</strong>, top of the list first. This ranking, not raw counts, is what the report leads with.</div>
   </div>
   <div class="arrow">▼</div>
 
   <div class="stage report">
-    <h2>Stage 12 — Report Generation <span class="tag" style="background:rgba(169,143,217,0.2);color:var(--purple)">multi-page, interactive</span></h2>
+    <h2>Stage 11 — Report Generation <span class="tag" style="background:rgba(169,143,217,0.2);color:var(--purple)">multi-page, interactive</span></h2>
     <ul class="cmd-list">
       <li>Landing page: stats/summary dashboard (assets found, live hosts, in-scope %, findings by severity, top 10 attack vectors)</li>
       <li>Attack Vector page: full ranked list, most-likely-vulnerable → least-likely, client-side filter by vuln type (SQLi, XSS, takeover, exposed secret, misconfig, etc.)</li>
       <li>Leaked/Sensitive Data page: dedicated view of every secret/credential/leak found (JS secrets, exposed .git, cloud buckets, breach data) — surfaced prominently, not buried in raw tool output</li>
-      <li>Per-stage detail pages: subdomains, ports, web, JS, screenshots, OSINT (the sections already built, kept as supporting evidence)</li>
+      <li>Per-stage detail pages: subdomains, ports, web, JS, screenshots (the sections already built, kept as supporting evidence)</li>
     </ul>
-    <div class="note">Self-contained HTML + inline JS for filtering (no server, no external CDN — must open standalone for client delivery). Aggregates Stage 11's ranking as the primary view.</div>
+    <div class="note">Self-contained HTML + inline JS for filtering (no server, no external CDN — must open standalone for client delivery). Aggregates Stage 10's ranking as the primary view.</div>
   </div>
 
 </main>

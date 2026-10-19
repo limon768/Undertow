@@ -171,13 +171,6 @@
     font-family: inherit; font-size: 11.5px; padding: 5px 10px; border-radius: 6px;
     border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary); cursor: pointer;
   }
-  .email-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .email-toolbar button {
-    font-family: inherit; font-size: 11.5px; padding: 5px 10px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary); cursor: pointer;
-  }
-  .email-toolbar button:hover { color: var(--text-primary); border-color: var(--text-secondary); }
-  .copy-msg { font-size: 11.5px; color: var(--status-good); }
 </style>
 </head>
 <body>
@@ -833,24 +826,10 @@
     </details>
 
     <details class="panel">
-      <summary><h2>OSINT / email gathering</h2><span class="chevron">▶</span></summary>
-      <div class="panel-body">
-        <div class="email-toolbar">
-          <button id="copy-emails" type="button">Copy all emails</button>
-          <span id="copy-emails-msg" class="copy-msg"></span>
-        </div>
-        <table><thead><tr><th>Email</th><th>Source</th></tr></thead><tbody><tr><td><code class="email-cell">j.doe@example.com</code></td><td>crosslinked (LinkedIn)</td></tr>
-<tr><td><code class="email-cell">a.smith@example.com</code></td><td>crosslinked (LinkedIn)</td></tr>
-<tr><td><code class="email-cell">admin@example.com</code></td><td>metagoofil (PDF metadata)</td></tr>
-<tr><td><code class="email-cell">support@example.com</code></td><td>bridgekeeper</td></tr></tbody></table>
-      </div>
-    </details>
-
-    <details class="panel">
       <summary><h2>Per-stage raw output files (one .txt per tool that ran, absolute rule)</h2><span class="chevron">▶</span></summary>
       <div class="panel-body">
         <div class="file-list">
-          Stage 1 — <code>subdomain/subscraper.txt</code> <code>amass_passive.txt</code> <code>subfinder.txt</code> <code>urlscan_subs.txt</code> → <code>all_passive_domain.txt</code> · <code>amass_active.txt</code> <code>reverse_dns.txt</code> → <code>all_activeScan_domain.txt</code> → <code>all_domain.txt</code><br>
+          Stage 1 — <code>subdomain/subscraper.txt</code> <code>subfinder.txt</code> <code>urlscan_subs.txt</code> → <code>all_passive_domain.txt</code> · <code>reverse_dns.txt</code> → <code>all_activeScan_domain.txt</code> → <code>all_domain.txt</code><br>
           Stage 2 — <code>subdomain/alive_domain.txt</code><br>
           Stage 3 — <code>subdomain/INSCOPE_domain.txt</code> <code>INSCOPE_subdomain_ip.txt</code> <code>OUT_OF_SCOPE_domain.txt</code><br>
           Stage 4 — <code>nmap/naabu.txt</code> <code>nmap.txt</code> <code>smap.txt</code> <code>shodan.txt</code><br>
@@ -858,7 +837,7 @@
           Stage 6 — <code>JS/js_active.txt</code> <code>js_passive.txt</code> <code>all_js.txt</code> <code>js_live.txt</code> <code>jsleak.txt</code> <code>JS/trufflehog.txt</code><br>
           Stage 8 — <code>MISC/cloud_assets.txt</code><br>
           Stage 9 — <code>wpscan/&lt;host&gt;.txt</code> <code>MISC/sslscan.txt</code> <code>MISC/testssl.txt</code> <code>MISC/ssh-audit.txt</code> <code>MISC/ike-scan.txt</code> <code>MISC/subzy.txt</code> <code>MISC/socialhunter.txt</code> <code>MISC/clickjack_poc.html</code> <code>MISC/git_exposure.txt</code> <code>MISC/nuclei.txt</code> <code>MISC/nikto.txt</code> (nuclei/nikto only when <code>--vuln-scan</code> is passed)<br>
-          Stage 10 — <code>email/All_Emails.txt</code>
+          Stage 10 — <code>attack_vectors.json</code> <code>attack_vectors.txt</code>
         </div>
         <div class="scope-note">Rule: every tool actually executed writes its own named <code>.txt</code> (or documented alternate extension) — never silently folded into another tool's file.</div>
       </div>
@@ -935,37 +914,6 @@
     });
   }
 
-  var copyEmailsBtn = document.getElementById('copy-emails');
-  if (copyEmailsBtn) {
-    copyEmailsBtn.addEventListener('click', function() {
-      var emails = Array.prototype.map.call(
-        document.querySelectorAll('#page-recon .email-cell'),
-        function(el) { return el.textContent.trim(); }
-      );
-      var text = emails.join('\n');
-      var msg = document.getElementById('copy-emails-msg');
-      function done() {
-        if (msg) {
-          msg.textContent = 'Copied ' + emails.length + ' email(s) to clipboard';
-          setTimeout(function() { msg.textContent = ''; }, 2500);
-        }
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done);
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); } catch (e) {}
-        document.body.removeChild(ta);
-        done();
-      }
-    });
-  }
 })();
 </script>
 </body>

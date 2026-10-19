@@ -2,7 +2,6 @@ from pathlib import Path
 
 DIRS = [
     "dirbrute",
-    "email",
     "JS",
     "Loot",
     "nmap/eyewitness/screens",

@@ -2,12 +2,12 @@
 
 Mirrors docs/workflow_v2.html exactly:
 
-  1A · passive (parallel): subscraper -m all, amass enum -passive, subfinder,
-       urlscan.io API, optional github-subdomains (needs a GitHub token)
+  1A · passive (parallel): subscraper -m all, subfinder, urlscan.io API,
+       optional github-subdomains (needs a GitHub token)
        -> merge/dedupe -> all_passive_domain.txt
 
-  1B · active: amass enum -active -norecursive, dnsx -ptr over scope.txt's
-       CIDRs/IPs, optional puredns+dnsgen permutation bruteforce (--wordlist)
+  1B · active: dnsx -ptr over scope.txt's CIDRs/IPs, optional puredns+dnsgen
+       permutation bruteforce (--wordlist)
        -> merge/dedupe -> all_activeScan_domain.txt
 
   1A + 1B merged/deduped -> all_domain.txt
@@ -76,25 +76,6 @@ def _run_subscraper(domain: str, outfile: Path, timeout: int, engagement_root: P
     native_report.unlink(missing_ok=True)
     runner.write_lines(outfile, sorted(found))
     return ToolResult(tool="subscraper", ran=True, returncode=proc.returncode, outfile=outfile, lines=len(found))
-
-
-def _run_amass_to_file(domain: str, outfile: Path, mode: str, timeout: int, engagement_root: Path) -> ToolResult:
-    """mode is 'passive' or 'active'."""
-    argv = ["amass", "enum", f"-{mode}", "-d", domain]
-    if mode == "active":
-        argv.append("-norecursive")
-    if not runner.have("amass"):
-        return ToolResult(tool="amass", ran=False, error="not installed")
-    timeout = runner.effective_timeout("amass", timeout)
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        runner.save_raw(engagement_root, outfile.name, exc.stdout or "", exc.stderr or "")
-        return ToolResult(tool="amass", ran=True, error=f"timeout after {timeout}s")
-    runner.save_raw(engagement_root, outfile.name, proc.stdout, proc.stderr)
-    found = _clean_subdomains(proc.stdout.splitlines(), domain)
-    runner.write_lines(outfile, sorted(found))
-    return ToolResult(tool="amass", ran=True, returncode=proc.returncode, outfile=outfile, lines=len(found))
 
 
 def _run_subfinder(domain: str, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
@@ -293,7 +274,6 @@ def run_stage1(
     # keeps each ToolResult's error handling simple and explicit)
     passive_results = [
         stage.add(_run_subscraper(domain, outdir / "subscraper.txt", timeout, engagement_root)),
-        stage.add(_run_amass_to_file(domain, outdir / "amass_passive.txt", "passive", timeout, engagement_root)),
         stage.add(_run_subfinder(domain, outdir / "subfinder.txt", timeout, engagement_root)),
         stage.add(_run_urlscan(domain, outdir / "urlscan_subs.txt", timeout)),
         stage.add(_run_github_subdomains(domain, outdir / "github_subs.txt", timeout, github_token, engagement_root)),
@@ -304,7 +284,6 @@ def run_stage1(
 
     # 1B active
     active_results = [
-        stage.add(_run_amass_to_file(domain, outdir / "amass_active.txt", "active", timeout, engagement_root)),
         stage.add(_run_dnsx_ptr(scope_file, outdir, outdir / "reverse_dns.txt", timeout, engagement_root)),
         stage.add(_run_bruteforce(domain, wordlist, outdir / "bruteforce_domain.txt", timeout, engagement_root)),
     ]

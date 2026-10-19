@@ -1,6 +1,7 @@
-# CLAUDE.md
+# UNDERTOW — architecture & design notes
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Architecture, pipeline rules, and design decisions for working with code in this
+repository. Read before modifying the pipeline.
 
 ## Tool name
 
@@ -10,11 +11,11 @@ v0.1.0).
 ## Project overview
 
 Recon automation for authorized external pentest engagements, built stage-by-stage to
-mirror the user's real manual methodology (Notion-exported command notes) — not a
+mirror a real manual recon methodology — not a
 generic recon framework. Goal: automate recon and produce a professional,
 attack-vector-graded HTML report. Orchestrates external CLI tools via `subprocess`.
 
-**Current state: all 12 stages implemented and validated.** The full Stage 0–12
+**Current state: all 11 stages implemented and validated.** The full Stage 0–11
 pipeline is real, working code in `modules/*.py`, orchestrated by `undertow.py`'s
 `run_pipeline()`, and was validated against a real external engagement, run
 against an isolated scratch copy of its scope files. The design docs/mockups
@@ -22,7 +23,7 @@ below are still the authoritative spec the code was built to match:
 
 - **`docs/workflow_v2.html`** — the authoritative pipeline spec. Every stage, every
   tool, every output filename, and the reasoning for every redundant-tool cut.
-- **`output/example_report_v2.html`** — the agreed final report design. Multi-tab:
+- **`output/example_report_v2.html`** — the final report design reference. Multi-tab:
   Dashboard / Attack Vectors / Leaked & Sensitive Data / Recon Detail (collapsible
   `<details>` panels).
 - **`output/example_engagement/`** — mock per-stage output directory showing the
@@ -34,7 +35,7 @@ below are still the authoritative spec the code was built to match:
 ## Repo layout
 
 - `undertow.py` — CLI entrypoint (`undertow`). `--check-tools`/`--install` (Stage 0),
-  plus `run_pipeline()` which chains all 12 stage modules sequentially. A real run
+  plus `run_pipeline()` which chains all 11 stage modules sequentially. A real run
   auto-creates the engagement folder (named `{client_name}_{YYYYMMDD}` when
   `-C/--client-name` is given, else the bare target) and populates it in the same
   command — no separate `-D` pre-step.
@@ -42,25 +43,43 @@ below are still the authoritative spec the code was built to match:
   - `setup.py` — engagement directory scaffold (`create_engagement()`, called inline
     at the start of a run)
   - `toolcheck.py` — Stage 0 tool registry + installer (covers every tool across all
-    12 stages, including the cloned-deps pattern `_install_cloned_py_tool()`)
+    11 stages, including the cloned-deps pattern `_install_cloned_py_tool()`); also
+    import-checks + auto-pip-installs the repo's own `requirements.txt`
+    (PYTHON_DEPS / `ensure_python_deps()`, PEP 668 --break-system-packages
+    fallback for Kali). An old Stage 10 OSINT module (metagoofil/exiftool/crosslinked/bridgekeeper) was removed during the redesign
   - `runner.py` — shared subprocess/file helpers (`run_tool`, `StageResult`,
     `ToolResult`, `read_lines`/`write_lines`/`merge_dedupe`); enforces Rule 1 (only
     write an output file when the tool actually ran)
   - `scope.py` — `Scope` model; in-scope iff (IP in scope.txt OR FQDN matches
     web_scope.txt) AND NOT out-of-scope. Uses stdlib `ipaddress`, not grepcidr.
+  - `knowledge.py` — single source of truth for the tool's baked-in attack-
+    surface data (dangerous-path manifest, deser cookie fingerprints, SSTI
+    engine matrix, per-stack FRAMEWORK_PROFILES + passive fingerprints).
+    Consumed by Stages 2/10/11. No runtime file or network dependency.
   - `scope_gate.py` — Stage 3 hard gate, writes `INSCOPE_domain.txt` /
     `INSCOPE_subdomain_ip.txt` / `OUT_OF_SCOPE_domain.txt` (audit-only)
-  - `subdomains.py` / `http_probe.py` / `ports.py` — Stage 1 / 2 / 4
+  - `http_probe.py` / `ports.py` — Stage 2 / 4
+    (`http_probe.py` also emits `framework_map.txt`, a merge of httpx
+    `-tech-detect`, a passive `-a 1` whatweb pass and knowledge.py's own
+    passive-signature profiles — the framework fingerprint Stage 10 grades
+    against and builds per-stack test plans from)
   - `web_discovery.py` / `js_analysis.py` / `screenshots.py` — Stage 5 / 6 / 7
-  - `cloud_assets.py` / `service_checks.py` / `osint.py` — Stage 8 / 9 / 10
-  - `grading.py` — Stage 11 attack-vector scoring
+  - `cloud_assets.py` / `service_checks.py` — Stage 8 / 9 (the old Stage 10
+    OSINT/email-gathering module was removed during the redesign)
+    (`service_checks.py` also runs three native zero-dependency probes in the
+    same style as the external tools: git-exposure check, deser/JWT cookie
+    fingerprint, clickjacking PoC generation)
+  - `grading.py` — Stage 10 attack-vector scoring
   - `dns_info.py` / `whois_info.py` — leftover from the old generic pipeline, no
     longer called by the real Stage 1–11 pipeline
 - `report/` — `generator_v2.py` + `templates/report_v2.html.j2` render the tabbed
   `report.html` per `output/example_report_v2.html`'s design (`generator.py` /
   `report.html.j2` are the old generic single-page report)
+- `wordlists/` — Stage 5's bundled ffuf wordlist (`wordlist.txt`: common web
+  paths merged with a curated quick-hit canary list of config-leak /
+  misconfiguration endpoints, deduped; ~4900 entries)
 - `docs/workflow_v2.html` — pipeline spec, read this first
-- `tools/subscraper/` (also `crosslinked/`, `bridgekeeper/`) — cloned deps
+- `tools/subscraper/` — cloned dep
   (git-ignored), `.venv/` — their Python deps (Kali blocks system pip installs)
 - `output/` — generated reports + example mocks, git-ignored
 
@@ -68,7 +87,7 @@ below are still the authoritative spec the code was built to match:
 
 - `undertow --check-tools [--install]` — Stage 0 tool check
 - `undertow <target> [-C "Client Name"] [-S scope.txt] [-WS web_scope.txt] [-MD example.com] [-OS out-of-scope.txt] [--vuln-scan] [--js-semgrep] ...` —
-  full Stage 0–12 pipeline against a target
+  full Stage 0–11 pipeline against a target
 - `pip3 install -r requirements.txt`
 - No tests/lint/CI exist yet.
 - **Directory scaffold is no longer a separate manual step.** The old `-D <name>`
@@ -83,9 +102,10 @@ below are still the authoritative spec the code was built to match:
     writes this into `web_scope.txt` itself (see no-scope-file fallback under rule 3)
   - `-OS <path>` — `out-of-scope.txt`, optional
   - `-C <name>` — client/brand name; drives the engagement folder name and is the
-    default for `--cloud-keyword`/`--company-name` when those aren't given separately.
+    default for `--cloud-keyword` when that isn't given separately.
   - Opt-in extras: `--wordlist` (Stage 1 puredns/dnsgen bruteforce), `--vuln-scan`
-    (Stage 6/9 nuclei/nikto), `--js-semgrep` (Stage 6), `--ffuf-wordlist` (Stage 5),
+    (Stage 6/9 nuclei/nikto), `--js-semgrep` (Stage 6), `--ffuf-wordlist`
+    (Stage 5 override — default is the bundled `wordlists/wordlist.txt`),
     `--shodan-use-cli` (Stage 4), `--github-token` (Stage 1).
   - **At least one of `-S` / `-WS` / `-MD` is required.** If none are given, refuse
     to run — there is no scope to gate on.
@@ -100,7 +120,7 @@ below are still the authoritative spec the code was built to match:
     otherwise-in-scope match (e.g. carve-outs within an in-scope CIDR/suffix), not
     the only way to be excluded.
 
-## Absolute rules established with the user (do not relitigate these)
+## Absolute rules (do not relitigate these)
 
 1. **One named output file per tool that actually runs.** If subzy runs, there is a
    `subzy.txt`. If sslscan runs, there is an `sslscan.txt`. Never silently fold one
@@ -125,9 +145,9 @@ below are still the authoritative spec the code was built to match:
      drop in by hand. No `scope.txt` (no IP/CIDR gate) gets created from `-MD` alone
      — only `-S` produces that. `out-of-scope.txt`/`-OS` still applies, and still
      always wins, if the client provides one.
-4. **Credential/password-spray is manual, out of tool scope entirely** (removed
-   Stage 7 early on — user runs CredMaster etc. themselves after getting
-   `email/All_Emails.txt` from Stage 10).
+4. **Credential/password-spray is manual, out of tool scope entirely** (an old
+   stage that produced `email/All_Emails.txt` for it was removed outright —
+   operators run CredMaster etc. themselves, entirely outside this tool).
 5. **Vulnerability-candidate triage ≠ confirmed findings.** `gf`-pattern-matched
    candidates (`Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,
   debug_logic}.txt`) are for manual verification, never auto-exploited, and never
@@ -135,17 +155,18 @@ below are still the authoritative spec the code was built to match:
 6. **Active vuln checks (Stage 9: wpscan, ssl/tls, ssh-audit, ike-scan, subzy,
    socialhunter, clickjack, git-exposure, nuclei/nikto) run last, in-scope only.**
    nuclei/nikto specifically are opt-in behind `--vuln-scan`, never default.
-7. **Stage 11 grading sorts most-likely-vulnerable → least-likely** — that ranking
+7. **Stage 10 grading sorts most-likely-vulnerable → least-likely** — that ranking
    *is* the report's primary view, not raw counts.
 
 ## Tool selection (redundancy already argued through — see docs/workflow_v2.html for full reasoning)
 
 - **Stage 1 passive**: subscraper (`-m all`, covers crt.sh/AlienVault/archive.org/
-  VirusTotal/Censys/Shodan/etc in one tool) + amass `-passive` + subfinder +
-  urlscan.io + optional github-subdomains. Standalone crt.sh call was dropped
-  (redundant, was being queried 3x).
-- **Stage 1 active**: amass `-active` + `dnsx -ptr` (reverse DNS over scope.txt
-  CIDRs). puredns/dnsgen bruteforce is opt-in only (`--wordlist`).
+  VirusTotal/Censys/Shodan/etc in one tool) + subfinder + urlscan.io + optional
+  github-subdomains. Standalone crt.sh call was dropped (redundant, was being
+  queried 3x).
+- **Stage 1 active**: `dnsx -ptr` (reverse DNS over scope.txt CIDRs).
+  puredns/dnsgen bruteforce is opt-in only (`--wordlist`). amass was removed
+  (unreliable/slow in practice).
 - **Stage 4 port scan**: naabu + targeted `nmap -sV -p<ports>` + `smap` (Shodan-
   backed, zero-packet) + direct Shodan/InternetDB lookups. **No full `-p-` scan**
   (dropped — too slow for the gain).
@@ -163,7 +184,7 @@ below are still the authoritative spec the code was built to match:
   known vendor/CDN library JS filtered out first (jquery, bootstrap, react, lodash,
   GA/GTM, etc. — never going to leak an app secret, just wastes scan time); each
   tool's own raw per-tool file stays unfiltered for Rule 1 fidelity.
-  **Automatic .map/minified handling (added 2026-10-01, user request)**: before
+  **Automatic .map/minified handling (added 2026-10-01)**: before
   trufflehog/semgrep run, every live JS is checked for a recoverable source map
   (`sourceMappingURL` comment, or the `<file>.js.map`/`<file>.min.map` convention)
   — if `sourcesContent` is embedded, the original pre-minification source tree is
@@ -171,10 +192,8 @@ below are still the authoritative spec the code was built to match:
   `js-beautify`'d into `JS/beautified/` instead. Both directories are passed to
   trufflehog/semgrep as extra scan targets alongside the raw downloaded JS —
   meaningfully better hit-rate than scanning one-line minified bundles directly.
-  **Reversal, 2026-10-01**: semgrep was originally dropped here as "wrong tool for
-  black-box minified JS" — that reasoning still holds (it's a weak fit on minified/
-  no-source-map code), but the user asked for it back explicitly, so it's in as
-  `semgrep scan --config auto --verbose`, opt-in behind `--js-semgrep`, additive
+  **Semgrep, opt-in by design (added 2026-10-01)**: it's a weak fit for raw
+  black-box minified JS, so it runs only behind `--js-semgrep` and additive
   only — never replaces jsleak as the load-bearing secret-finder. LazyEgg (GUI-only,
   not automatable) and manual source-view/browser-extension phases are still dropped.
 - **`gf` requires a manual pattern-pack install** — the binary ships with zero
@@ -182,28 +201,25 @@ below are still the authoritative spec the code was built to match:
   box (14 categories: sqli, xss, lfi, ssrf, redirect, idor, rce, ssti, debug_logic,
   img-traversal, interestingEXT/params/subs, jsvar), and `toolcheck.py`'s registry
   covers it (plus `jsleak` and `smap`) — all resolved.
-- **Stage 10 OSINT**: metagoofil/crosslinked/bridgekeeper → `All_Emails.txt`.
-  Dehashed was explicitly removed (passive breach lookup dropped per user request).
-
 ## Report design notes
 
-- Severity (Critical/High/Medium/Low/Info) maps to the `dataviz` skill's status
+- Severity (Critical/High/Medium/Low/Info) maps to a fixed status
   palette (critical/serious/warning/good + muted gray for info — info isn't a real
   status color, just de-emphasized).
-- Vuln-type filter chips use the dataviz categorical palette, fixed order, capped at
+- Vuln-type filter chips use the categorical palette, fixed order, capped at
   8 slots (secret/misconfig/takeover/outdated/tls/access/injection/network) — do not
-  add a 9th category without dropping/merging one, per the skill's hard rule.
+  add a 9th category without dropping/merging one.
 - **CSS gotcha already hit and fixed once**: define theme tokens on `:root` (and
   `:root[data-theme="dark"]` / the `prefers-color-scheme` media query scoped to
   `:root:where(:not([data-theme="light"]))`), never on a wrapper `<div class=
   "viz-root">`. That div-scoped pattern is for a chart *widget* embedded in a larger
-  host page (per the dataviz skill's own example) — using it for a whole standalone
+  host page — using it for a whole standalone
   page broke `<body>`'s background/text color since body sits outside the div in the
   DOM and couldn't see the custom properties.
 - Recon Detail tab uses native `<details>`/`<summary>` toggles (expand-all/collapse-
   all buttons) because there's a lot of supporting data — don't flatten it back into
   one long scroll.
-- Stage 9 tables have specific user-mandated column shapes — see
+- Stage 9 tables have specific fixed column shapes — see
   `output/example_report_v2.html`'s "Service / vulnerability checks" panel:
   WPScan (Plugin/Theme, Version, Vulnerable-to), SSL/TLS (IP/FQDN, TLS1.0, TLS1.1),
   IKE (Asset, Hash found?), Subzy (Subdomain, Likelihood %), SocialHunter (Asset,
@@ -211,12 +227,10 @@ below are still the authoritative spec the code was built to match:
 
 ## Data handling caution
 
-Earlier in this project the user dropped Notion exports into `/tmp` (world-writable)
-that contained a live-looking AWS key/secret, a WPScan API token, and real client
-names mixed into recon methodology notes. Already flagged to the user once — if
-more Notion/client exports show up in `/tmp`, extract to the session scratchpad
-rather than leaving parsed copies sitting in `/tmp`, and re-flag if new sensitive
-content appears.
+Never leave engagement exports (scope files, credential-bearing notes, client
+names) sitting unencrypted in `/tmp` (world-writable). Parse into an
+appropriate scratch location or the engagement root instead, and re-verify
+nothing sensitive is left behind when done.
 
 ## Stage 7 — Screenshots
 
@@ -229,12 +243,12 @@ free). Stage 4's `_run_nmap` now also caches its raw XML output internally
 
 **Bug found via real-engagement testing**: EyeWitness does **not** try both
 http and https for a bare hostname (no scheme) by default — it only tried
-`http://host`, and every one of a VPN-portal-heavy real scope (Citrix/VPN/SFTP
-gateways, HTTPS-only) failed as Timeout/BadStatus. Fixed by adding
-`--prepend-https` (tries both schemes). Confirmed against real data:
-0 → 11/16 successful captures. The remaining 3 timeouts are the same class of
-slow-portal issue already seen with jsleak on the client's Citrix gateway — a real
-infra characteristic of this client's VPN gateways, not a code gap.
+`http://host`, and HTTPS-only VPN-portal-heavy scopes (Citrix/VPN/SFTP
+gateways) fail as Timeout/BadStatus. Fixed by adding
+`--prepend-https` (tries both schemes); capture success on a real
+HTTPS-only scope went 0 → 11/16 with the fix. Remaining timeouts are the
+slow-portal class (slow VPN/portals time out before capture), a real infra
+characteristic, not a code gap.
 
 ## Stage 8 — Cloud Assets
 
@@ -242,7 +256,7 @@ infra characteristic of this client's VPN gateways, not a code gap.
 explicit `--cloud-keyword`, never guessed from the domain, since scope.txt/
 web_scope.txt don't carry a brand name). "Shodan Karma" dropped — not a real,
 verifiable Shodan CLI/API feature (checked `shodan --help` + Shodan's docs;
-user confirmed dropping it 2026-10-01 rather than guessing a replacement).
+dropped 2026-10-01 rather than guessing a replacement).
 `aws s3 ls --no-sign-request` on any bucket cloud_enum marks `public` is
 implemented natively over unauthenticated HTTP instead of shelling out to the
 `aws` CLI (not installed on this box, and that's literally all
@@ -270,7 +284,7 @@ All 9 checks implemented in `modules/service_checks.py`. Notable decisions:
   `alive_domain.txt` doesn't retain which scheme actually responded, so a
   shared `_resolve_base_url()` re-probes https then http per host.
 - subzy's real output is binary (VULNERABLE/NOT VULNERABLE), not a confidence
-  score — mapped to 100%/0% to satisfy the user-mandated "Likelihood %"
+  score — mapped to 100%/0% to satisfy the "Likelihood %"
   column shape without fabricating a number subzy doesn't actually produce.
 - **Real bug found via testing**: ike-scan's "no IKE service here" signal is
   *not* a literal "No response" string in its output (that never appears) —
@@ -289,35 +303,34 @@ All 9 checks implemented in `modules/service_checks.py`. Notable decisions:
   `http error` (the remainder being the same known-slow hosts already
   isolated elsewhere in this engagement, not a new gap).
 
-## Stage 10 — OSINT / Email Gathering
-
-`crosslinked` and `bridgekeeper` weren't on this box — both cloned (same
-clone+shared-venv pattern as `subscraper`; `toolcheck.py` generalized that
-pattern into `_install_cloned_py_tool()` so all three share it) from
-`m8sec/CrossLinked` and `0xZDH/BridgeKeeper`. `metagoofil` on this box's
-version only searches+downloads documents, it no longer extracts metadata
-itself — `exiftool` pulls Author/Creator/LastModifiedBy fields from whatever
-it downloads instead. All three need an explicit `--company-name` (except
-metagoofil, which only needs the domain) — never guessed, same pattern as
-Stage 8's `--cloud-keyword`.
-
-Verified live against a real (small, open-source, not-really-a-corporate-
-LinkedIn-entity) target: `crosslinked` correctly hit Google's actual 429
-rate-limit and a genuine "no results" from Bing — confirms the wrapper
-handles the documented Google/Bing scraping fragility cleanly rather than
-masking a parse bug as an empty result.
-
-## Stage 11 — Grading / Attack Vector Scoring (core deliverable)
+## Stage 10 — Grading / Attack Vector Scoring (core deliverable)
 
 `modules/grading.py` reads every graded output file Stages 2–9 may have
-produced (never Loot/vuln_candidates/* — rule 5 — and never All_Emails.txt —
-rule 4, OSINT feeds the user's manual process, not a vuln) and assigns each
+produced (never Loot/vuln_candidates/* — rule 5 — and OSINT/email gathering
+no longer exists in the pipeline at all; rule 4 keeps it that way) and assigns each
 finding a severity + one-line rationale into one of the 8 fixed vtype slots
 (secret/misconfig/takeover/outdated/tls/access/injection/network — do not add
 a 9th without dropping one, report-design rule). Sorted severity-first, vtype
 slot order as a stable tie-break — absolute rule 7. Writes
-`attack_vectors.json` (structured, for Stage 12) + `attack_vectors.txt`
+`attack_vectors.json` (structured, for Stage 11) + `attack_vectors.txt`
 (human-readable) to the engagement root.
+
+**Framework-aware grading (curated dangerous-leak manifest)**: Stage 2's
+`framework_map.txt` (fingerprint from httpx `-tech-detect`/`-web-server`,
+same run as alive_domain.txt) feeds Stage 10's ffuf grader. Dirbrute hits are
+matched against a dangerous-leak manifest (curated config-leak +
+default-dangerous-endpoint paths) — Spring actuators, Laravel Ignition/Telescope/`/storage/logs/laravel.log`,
+Rails `config/master.key`, Symfony `/_profiler`, Go `/debug/pprof`,
+ColdFusion `/CFIDE/administrator`, Tomcat `/manager/html`, `.env*`/`wp-config.php`/
+`id_rsa`-style secret files, etc. Framework-conditional entries override
+severity + rationale when the fingerprint confirms the stack (Laravel `.env` =
+critical: APP_KEY = session forgery + CVE-2018-15133 RCE; Django `settings.py`
+= critical: SECRET_KEY). Unmatched sensitive-looking paths keep the generic
+medium fallback. Stage 9's deser/JWT cookie fingerprints grade high
+(serialized formats = injection surface, `alg:none` = forgery); sane-algorithm
+JWTs are recorded but not graded. The report's vuln-candidate panel carries an
+SSTI engine-confirmation playbook filtered to
+fingerprinted engines — candidates themselves stay ungraded (rule 5).
 
 **Real false-positive bug found via this stage's own real-data validation**
 (the bug was actually in Stage 9's git-exposure check, surfaced once grading
@@ -329,21 +342,30 @@ HTML page got flagged as exposed git ref data. Fixed with a strict format
 check — a real git HEAD file is tiny and is either `ref: refs/heads/<branch>`
 or a bare 40-char SHA1, nothing else qualifies.
 
-## Stage 12 — Report Generation
+## Stage 11 — Report Generation
 
 `report/templates/report_v2.html.j2` + `report/generator_v2.py` render the
-agreed tabbed design (`output/example_report_v2.html`) as a single
-self-contained `<engagement_root>/report.html` — CSS/JS copied verbatim from
-the mock (already dataviz-skill-compliant palette, per the report-design
+tabbed design (`output/example_report_v2.html`) as a single
+self-contained `<engagement_root>/report.html` — CSS/JS taken from the
+reference design (same palette as the report-design
 notes above), body sections converted to Jinja2 loops over real per-stage
 data. Screenshots are embedded as base64 data URIs (not referenced by relative
 path) so the file is genuinely standalone — real engagement runs are several
 MB because of this, which is the correct tradeoff for "must open standalone
 for client delivery," not a bug.
 
+**Definitive empty-state messages** — a panel never says ambiguous things like
+"not run, or no hits". Stage 8's cloud panel picks between three verdicts via
+`generator_v2._cloud_status()` (output-file existence is the discriminator):
+`MISC/cloud_assets.txt` exists → ran (empty file = confirmed clean, rows =
+findings); only `RAW/cloud_assets.txt` exists → ran but didn't complete
+(timeout/error — cloud_assets.py bails before the MISC write), results marked
+inconclusive; neither → did not run (no `-C`/`--cloud-keyword`, never guessed,
+or cloud_enum missing).
+
 **Known, deliberate omission**: the mock also had DNS-records and WHOIS
 panels. Those come from `modules/dns_info.py`/`whois_info.py` — the *old*
-generic pipeline this project is replacing, which Stage 1-11's real pipeline
+generic pipeline this project is replacing, which Stage 1-10's real pipeline
 never calls. There's no real stage producing that data, so the generator
 doesn't fabricate empty panels for it rather than silently dropping it
 unflagged.
@@ -353,7 +375,7 @@ filter chip: per the original workflow spec text, exposed .git and public
 cloud buckets belong there too even though their Attack-Vector vtype is
 "misconfig" for chip-filtering purposes — handled via an explicit title-based
 allowlist in `generator_v2.py`, not a grading.py change (report-level editorial
-curation, separate from Stage 11's vtype categorization).
+curation, separate from Stage 10's vtype categorization).
 
 **Validated two ways**: rendered against the mock `example_engagement/` data
 and screenshotted via headless chromium (not just a static-file read) — all
@@ -365,8 +387,8 @@ data — 36 real findings, correct stat tiles, correct empty-state handling on
 the Leaked tab (no secrets found this engagement, confirmed true per Stage
 6/8's own real results).
 
-**Found during this validation** (quality gap, not a functional bug): Stage
-11's semgrep grader originally labeled every finding's asset as a generic
+**Found during this validation** (quality gap, not a functional bug): the
+grading stage's semgrep grader originally labeled every finding's asset as a generic
 "beautified/recovered JS" string. Fixed by tracking semgrep's own file-path
 lines as state while parsing its verbose text output, so each finding now
 attributes to its actual source file/URL — confirmed against real data.
@@ -378,7 +400,7 @@ findings are unaffected. Not worth a second full semgrep invocation with
 
 ## Next session
 
-All 12 stages of docs/workflow_v2.html are implemented and validated against
+All 11 stages of docs/workflow_v2.html are implemented and validated against
 a real external engagement, run against an isolated scratch copy of its scope
 files — never the live engagement directory.
 Remaining open items, none blocking:
@@ -386,7 +408,7 @@ Remaining open items, none blocking:
   resume-from-stage-N support if a long real engagement run is interrupted.
 - `gf`/`jsleak`/`smap` pattern-pack / registry gaps mentioned early in this
   file are now resolved — toolcheck.py's registry covers every tool across
-  all 12 stages.
+  all 11 stages.
 - Possible future polish: semgrep --json pass for exact local-file asset
-  names (see Stage 12 notes above); DNS/WHOIS panel if those stages ever get
+  names (see Stage 11 notes above); DNS/WHOIS panel if those stages ever get
   formally added back to the real pipeline.
