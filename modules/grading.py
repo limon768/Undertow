@@ -578,6 +578,46 @@ def _grade_nuclei(root: Path, filename: str, stage_label: str) -> list[Finding]:
     return findings
 
 
+# Path-naming heuristic only — "/api/admin/..." returning 200 anonymously is
+# worth a manual look, but the name alone isn't proof the data is sensitive
+# (plenty of apps have an intentionally public /api/user-count or similar).
+SENSITIVE_ENDPOINT_RE = re.compile(
+    r"/(admin|internal|manage|account|user|profile|settings|config|private|"
+    r"dashboard|billing|payment|order|employee|staff|hr)s?(?:[/?]|$)", re.IGNORECASE)
+
+
+def _grade_attack_surface(root: Path) -> list[Finding]:
+    """Stage 6c's anonymous-access probe (Loot/api_endpoints.json): an
+    endpoint whose path looks like it should require auth (admin/account/
+    internal/etc.) but came back with real data and zero auth signal
+    (no 401/403, no login redirect) at all is worth surfacing on the graded
+    report, not left as recon-only data on the Attack Surface Map tab. Kept
+    at medium, not high — the path-name heuristic is suggestive, not proof,
+    and the rationale says so explicitly rather than overclaiming."""
+    f = root / "Loot" / "api_endpoints.json"
+    if not f.exists():
+        return []
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    findings = []
+    for r in rows:
+        if r.get("auth_required") != "no" or not SENSITIVE_ENDPOINT_RE.search(r.get("url", "")):
+            continue
+        findings.append(Finding(
+            "medium", "access", "Sensitive-looking endpoint reachable with no auth",
+            r["url"],
+            f"Anonymous {r['method']} request (no cookies/session) returned "
+            f"{r.get('note', 'HTTP 200')} with no login/401/403 signal at all. The path name "
+            "suggests this should require authentication — confirm manually before treating "
+            "this as a confirmed access-control bypass; naming alone isn't proof the data "
+            "returned is actually sensitive.",
+            "Attack Surface Mapping",
+        ))
+    return findings
+
+
 NIKTO_BANNER_RE = re.compile(
     r"^\+ (Target\b|Start Time|End Time|Server:|SSL Info|Platform|Multiple IPs|Root page|No CGI Directories|"
     r"Scan terminated|Message:|\d+ (requests?|hosts?\(s\)|host\(s\)|items?))", re.IGNORECASE)
@@ -607,6 +647,7 @@ GRADERS = [
     _grade_wpscan, _grade_ssl, _grade_ssh_audit, _grade_ike, _grade_subzy,
     _grade_socialhunter, _grade_git_exposure, _grade_clickjack,
     _grade_unsupported_software, _grade_version_disclosure,
+    _grade_attack_surface,
 ]
 
 

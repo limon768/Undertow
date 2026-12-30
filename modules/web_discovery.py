@@ -30,15 +30,16 @@ DEFAULT_FFUF_WORDLIST = _BUNDLED_FFUF_WORDLIST if _BUNDLED_FFUF_WORDLIST.exists(
 
 # --------------------------------------------------------------- 5 · crawl + archive
 
-def _run_katana(inscope_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+def _run_katana(targets_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
     if not runner.have("katana"):
         return ToolResult(tool="katana", ran=False, error="not installed")
     try:
         proc = subprocess.run(
-            ["katana", "-list", str(inscope_file), "-silent", "-d", "3", "-fs", "fqdn"],
+            ["katana", "-list", str(targets_file), "-silent", "-d", "3", "-fs", "fqdn"],
             capture_output=True,
             text=True,
             timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         runner.save_raw(engagement_root, outfile.name, exc.stdout or "", exc.stderr or "")
@@ -74,12 +75,12 @@ def _run_gau(inscope_file: Path, outfile: Path, timeout: int, engagement_root: P
 
 # ---------------------------------------------------------- content discovery
 
-def _run_ffuf_host(host: str, wordlist: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+def _run_ffuf_host(host: str, base_url: str, wordlist: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
     json_tmp = outfile.parent / f".ffuf_native_{host}.json"
     try:
         proc = subprocess.run(
             [
-                "ffuf", "-u", f"https://{host}/FUZZ", "-w", str(wordlist),
+                "ffuf", "-u", f"{base_url}/FUZZ", "-w", str(wordlist),
                 "-mc", "200,204,301,302,307,401,403",
                 "-ac", "-ic", "-s", "-of", "json", "-o", str(json_tmp),
             ],
@@ -114,7 +115,7 @@ def _run_ffuf_host(host: str, wordlist: Path, outfile: Path, timeout: int, engag
     return ToolResult(tool="ffuf", ran=True, returncode=proc.returncode, outfile=outfile, lines=len(lines), detail=host)
 
 
-def _run_ffuf(hosts: list[str], outdir: Path, wordlist: Path | None, timeout: int, engagement_root: Path) -> list[ToolResult]:
+def _run_ffuf(base_urls: dict[str, str], outdir: Path, wordlist: Path | None, timeout: int, engagement_root: Path) -> list[ToolResult]:
     wl = wordlist or DEFAULT_FFUF_WORDLIST
     if not runner.have("ffuf"):
         return [ToolResult(tool="ffuf", ran=False, error="not installed")]
@@ -122,19 +123,21 @@ def _run_ffuf(hosts: list[str], outdir: Path, wordlist: Path | None, timeout: in
         return [ToolResult(tool="ffuf", ran=False, error=f"wordlist not found: {wl}")]
 
     outdir.mkdir(parents=True, exist_ok=True)
-    return [_run_ffuf_host(host, wl, outdir / f"ffuf_{host}.txt", timeout, engagement_root) for host in hosts]
+    return [
+        _run_ffuf_host(host, base_url, wl, outdir / f"ffuf_{host}.txt", timeout, engagement_root)
+        for host, base_url in base_urls.items()
+    ]
 
 
 # ------------------------------------------------------------------- cariddi
 
-def _run_cariddi(inscope_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+def _run_cariddi(targets: list[str], outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
     if not runner.have("cariddi"):
         return ToolResult(tool="cariddi", ran=False, error="not installed")
-    hosts = runner.read_lines(inscope_file)
     try:
         proc = subprocess.run(
             ["cariddi", "-e", "-err"],
-            input="\n".join(hosts),
+            input="\n".join(targets),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -151,14 +154,13 @@ def _run_cariddi(inscope_file: Path, outfile: Path, timeout: int, engagement_roo
 
 # ------------------------------------------------------------------ WAF/403
 
-def _run_waf_403_split(inscope_file: Path, outdir: Path, timeout: int, engagement_root: Path) -> list[ToolResult]:
+def _run_waf_403_split(targets: list[str], outdir: Path, timeout: int, engagement_root: Path) -> list[ToolResult]:
     if not runner.have("httpx"):
         return [ToolResult(tool="httpx-waf", ran=False, error="not installed")]
-    hosts = runner.read_lines(inscope_file)
     try:
         proc = subprocess.run(
             [runner.httpx_bin(), "-cdn", "-sc", "-json", "-silent", "-timeout", "5", "-retries", "0"],
-            input="\n".join(hosts),
+            input="\n".join(targets),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -200,6 +202,7 @@ def run_stage5(
     *,
     timeout: int = 300,
     ffuf_wordlist: Path | None = None,
+    extra_ports: str = "",
 ) -> StageResult:
     loot_dir = engagement_root / "Loot"
     dirbrute_dir = engagement_root / "dirbrute"
@@ -213,19 +216,35 @@ def run_stage5(
         stage.add(ToolResult(tool="web_discovery", ran=False, error="INSCOPE_domain.txt is empty — nothing to crawl"))
         return stage
 
-    katana_r = stage.add(_run_katana(inscope_domain_file, loot_dir / "katana.txt", timeout, engagement_root))
+    # INSCOPE_domain.txt carries bare hostnames only, no scheme/port — every
+    # tool below needs a real reachable base URL, so resolve one per host
+    # first (bare host on 80/443, then each --extra-ports port) the same way
+    # Stage 9's _resolve_base_url already does, instead of silently defaulting
+    # every tool to port 80/443 against a host whose web app actually listens
+    # elsewhere (e.g. a dev/test app on a non-standard port).
+    base_urls: dict[str, str] = {}
+    for host in hosts:
+        resolved = runner.resolve_base_url(host, timeout=10, extra_ports=extra_ports)
+        if resolved:
+            base_urls[host] = resolved
+    targets = list(base_urls.values()) or hosts
+    targets_file = loot_dir / ".web_targets.txt"
+    runner.write_lines(targets_file, targets)
+
+    katana_r = stage.add(_run_katana(targets_file, loot_dir / "katana.txt", timeout, engagement_root))
     gau_r = stage.add(_run_gau(inscope_domain_file, loot_dir / "gau.txt", timeout, engagement_root))
 
     url_sources = [r.outfile for r in (katana_r, gau_r) if r.outfile]
     urls_file = runner.merge_dedupe(url_sources, loot_dir / "urls.txt")
     stage.outputs["urls"] = urls_file
 
-    for r in _run_ffuf(hosts, dirbrute_dir, ffuf_wordlist, timeout, engagement_root):
+    for r in _run_ffuf(base_urls, dirbrute_dir, ffuf_wordlist, timeout, engagement_root):
         stage.add(r)
 
-    stage.add(_run_cariddi(inscope_domain_file, loot_dir / "cariddi.txt", timeout, engagement_root))
+    stage.add(_run_cariddi(targets, loot_dir / "cariddi.txt", timeout, engagement_root))
 
-    for r in _run_waf_403_split(inscope_domain_file, subdomain_dir, timeout, engagement_root):
+    for r in _run_waf_403_split(targets, subdomain_dir, timeout, engagement_root):
         stage.add(r)
 
+    targets_file.unlink(missing_ok=True)
     return stage

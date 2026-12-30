@@ -20,6 +20,11 @@ Four blobs live here:
                           value recon endpoints, and a bug-class susceptibility
                           profile. Consumed by Stage 2's fingerprinting and
                           Stage 10's per-stack manual test plan.
+5. OAUTH_SIGNATURES / CLIENT_SIDE_JS_PATTERNS — Attack Surface Map signatures:
+                          OAuth/SSO provider markers (Stage 2's homepage pass)
+                          and client-side JS behavior patterns (postMessage
+                          handlers, localStorage token read/write — Stage 6's
+                          JS content scan).
 
 Bug-class susceptibility uses 4 levels: "high" (no built-in mitigation /
 frequent root cause), "moderate" (mitigable, common foot-gun), "low" (strong
@@ -92,6 +97,47 @@ JS_SECRET_PATTERNS: list[tuple[str, str, str]] = [
     ("Hardcoded credential assignment", "medium",
      r"(?i)(?:api_?key|client_?secret|secret_?key|access_?token|auth_?token|passw(?:or)?d)[\"']?\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']"),
 ]
+
+
+# ------------------------------------------- Attack Surface Map signatures
+
+# (provider, regex) over a homepage's HTML/headers (Stage 2's existing
+# one-GET-per-host pass, see http_probe._native_profile_pass) — identifies
+# which OAuth/SSO provider(s) a site federates auth to, for the report's
+# Attack Surface Map "Authentication" section. Order doesn't matter, every
+# match is kept (a site can federate to more than one provider).
+OAUTH_SIGNATURES: list[tuple[str, re.Pattern]] = [
+    ("Google", re.compile(r"accounts\.google\.com/o/oauth2|apis\.google\.com/js/platform", re.I)),
+    ("Microsoft / Azure AD", re.compile(r"login\.microsoftonline\.com|login\.live\.com", re.I)),
+    ("Okta", re.compile(r"[\w-]+\.okta(?:preview)?\.com", re.I)),
+    ("Auth0", re.compile(r"[\w-]+\.auth0\.com", re.I)),
+    ("AWS Cognito", re.compile(r"[\w-]+\.auth\.[\w-]+\.amazoncognito\.com|cognito-idp", re.I)),
+    ("GitHub", re.compile(r"github\.com/login/oauth", re.I)),
+    ("Facebook", re.compile(r"connect\.facebook\.net|facebook\.com/[\w.]+/dialog/oauth", re.I)),
+    ("Apple", re.compile(r"appleid\.apple\.com/auth", re.I)),
+    ("Generic OIDC", re.compile(r"/\.well-known/openid-configuration|response_type=code&|oauth2?/authorize", re.I)),
+    ("SAML", re.compile(r"urn:oasis:names:tc:SAML|/saml/(?:login|sso|acs)\b", re.I)),
+]
+
+# Client-side JS behavior patterns for Stage 6's content scan (one GET per
+# live JS URL, see js_analysis._scan_client_side_js). Each is a real security-
+# relevant pattern in its own right: an unchecked postMessage handler (no
+# origin check before acting on event.data) is a classic DOM-based trust
+# issue; a token kept in localStorage (vs an HttpOnly cookie) is readable by
+# any XSS on the same origin, raising the stakes of an otherwise "just" XSS
+# finding. Reported as presence signals for the report/manual review, not
+# auto-graded — telling a checked postMessage handler from an unchecked one
+# needs reading the handler body, which a regex can't reliably do.
+CLIENT_SIDE_JS_PATTERNS: dict[str, re.Pattern] = {
+    "postmessage_handler": re.compile(r"addEventListener\(\s*[\"']message[\"']", re.I),
+    "postmessage_origin_check": re.compile(r"\.origin\s*(?:===?|!==?)\s*[\"']|event\.origin", re.I),
+    "localstorage_token_write": re.compile(
+        r"localStorage\.setItem\(\s*[\"'][^\"']*(?:token|jwt|auth|session|access_?key|api_?key)[^\"']*[\"']", re.I),
+    "localstorage_token_read": re.compile(
+        r"localStorage\.getItem\(\s*[\"'][^\"']*(?:token|jwt|auth|session|access_?key|api_?key)[^\"']*[\"']", re.I),
+    "sessionstorage_token": re.compile(
+        r"sessionStorage\.(?:setItem|getItem)\(\s*[\"'][^\"']*(?:token|jwt|auth|session)[^\"']*[\"']", re.I),
+}
 
 
 # ------------------------------------------ Stage 10: unsupported software

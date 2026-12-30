@@ -175,6 +175,34 @@ def http_session():
     return requests.Session()
 
 
+def resolve_base_url(host: str, timeout: int, extra_ports: str = "") -> str | None:
+    """Scheme (+ optional non-standard port) resolution for stages that need a
+    real URL, not just a hostname — INSCOPE_domain.txt (Stage 3) carries
+    neither, so this re-probes https then http on the bare host, then the
+    same pair against each `--extra-ports` port, and returns the first base
+    URL that answers with anything under 500. Same convention EyeWitness's
+    --prepend-https effectively does for Stage 7, extended with port support
+    so a target like `127.0.0.1:40000` (app on a non-standard port, nothing
+    on 80/443) is still reachable by Stage 5/6/9 instead of silently
+    probing a dead default port.
+    """
+    import requests
+
+    candidates = [host]
+    for port in (p.strip() for p in extra_ports.split(",") if p.strip()):
+        candidates.append(f"{host}:{port}")
+
+    for candidate in candidates:
+        for scheme in ("https", "http"):
+            try:
+                resp = requests.head(f"{scheme}://{candidate}/", timeout=min(timeout, 10), allow_redirects=False)
+                if resp.status_code < 500:
+                    return f"{scheme}://{candidate}"
+            except requests.RequestException:
+                continue
+    return None
+
+
 # TimeoutExpired.stdout/.stderr are always bytes (even when the subprocess.run
 # call used text=True — CPython builds the exception from raw pipes before
 # decoding). All the `except TimeoutExpired: save_raw(..., exc.stdout, ...)`

@@ -9,6 +9,11 @@ Reads only INSCOPE_domain.txt (Stage 3's locked scope gate output).
   jsleak -s -l                     -> JS/jsleak.txt (secretFinder + linkFinder,
                                        no -k: it requests off-scope links; one tool — replaces
                                        standalone SecretFinder/LinkFinder/gf)
+  client-side signal scan (native) -> JS/client_side_signals.txt (postMessage
+                                       handlers + localStorage/sessionStorage
+                                       token usage, knowledge.CLIENT_SIDE_JS_PATTERNS
+                                       — feeds the report's Attack Surface Map tab,
+                                       capped at 200 live JS URLs)
   source-map recovery (automatic)   -> JS/sourcemaps.txt + JS/recovered_src/
                                        (any `.js.map`/`sourceMappingURL` found
                                        is parsed for sourcesContent — often a
@@ -93,15 +98,16 @@ def _strip_vendor_libs(urls: list[str]) -> list[str]:
 
 # --------------------------------------------------------------- crawl + archive
 
-def _run_katana_js(inscope_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+def _run_katana_js(targets_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
     if not runner.have("katana"):
         return ToolResult(tool="katana-js", ran=False, error="not installed")
     try:
         proc = subprocess.run(
-            ["katana", "-list", str(inscope_file), "-silent", "-d", "5", "-jc", "-fs", "fqdn"],
+            ["katana", "-list", str(targets_file), "-silent", "-d", "5", "-jc", "-fs", "fqdn"],
             capture_output=True,
             text=True,
             timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         runner.save_raw(engagement_root, outfile.name, exc.stdout or "", exc.stderr or "")
@@ -376,6 +382,47 @@ def _beautify_minified(js_live_file: Path, already_recovered: dict, outdir: Path
     return ToolResult(tool="js-beautify", ran=True, returncode=0, outfile=beaut_dir, lines=produced)
 
 
+# ------------------------------------------------- client-side signal scan
+
+def _scan_client_side_js(js_live_file: Path, outfile: Path, timeout: int, engagement_root: Path) -> ToolResult:
+    """Native content scan (no external tool) over every live JS URL for the
+    Attack Surface Map's Client-Side section: postMessage handlers (and
+    whether they check event.origin before acting — can't fully resolve a
+    regex, flagged for manual review either way) and token values kept in
+    localStorage/sessionStorage (readable by any same-origin XSS, raising
+    the stakes of such a finding). Capped at 200 URLs — this is a cheap
+    regex pass per body, not a tool with its own budget to isolate like
+    jsleak's per-host split, so one generous global cap is enough."""
+    urls = _live_urls(js_live_file)[:200]
+    if not urls:
+        return ToolResult(tool="client-side-js-scan", ran=False, error="js_live.txt is empty, nothing to scan")
+
+    session = runner.http_session()
+    findings: dict[str, set[str]] = {}
+    scanned = 0
+    for url in urls:
+        try:
+            resp = session.get(url, timeout=8)
+            resp.raise_for_status()
+        except Exception:
+            continue
+        scanned += 1
+        text = resp.text
+        for label, rx in knowledge.CLIENT_SIDE_JS_PATTERNS.items():
+            if rx.search(text):
+                findings.setdefault(label, set()).add(url)
+
+    if scanned == 0:
+        return ToolResult(tool="client-side-js-scan", ran=True, error="no live JS URL could be fetched")
+
+    lines = []
+    for label in sorted(findings):
+        for url in sorted(findings[label]):
+            lines.append(f"{label}: {url}")
+    runner.write_lines(outfile, lines)
+    return ToolResult(tool="client-side-js-scan", ran=True, outfile=outfile, lines=len(lines))
+
+
 # ---------------------------------------------------------------------- jsleak
 
 def _host_of(url: str) -> str:
@@ -579,6 +626,7 @@ def run_stage6(
     timeout: int = 300,
     vuln_scan: bool = False,
     js_semgrep: bool = False,
+    extra_ports: str = "",
 ) -> StageResult:
     outdir = engagement_root / "JS"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -590,8 +638,17 @@ def run_stage6(
         stage.add(ToolResult(tool="js_analysis", ran=False, error="INSCOPE_domain.txt is empty — nothing to crawl"))
         return stage
 
-    active_r = stage.add(_run_katana_js(inscope_domain_file, outdir / "js_active.txt", timeout, engagement_root))
+    # Same bare-host-has-no-port problem as Stage 5 — resolve a real base URL
+    # per host (including --extra-ports) before handing targets to katana-js,
+    # so a non-standard-port app's JS is actually reachable for the crawl.
+    base_urls = [u for h in hosts if (u := runner.resolve_base_url(h, timeout=10, extra_ports=extra_ports))]
+    targets = base_urls or hosts
+    targets_file = outdir / ".web_targets.txt"
+    runner.write_lines(targets_file, targets)
+
+    active_r = stage.add(_run_katana_js(targets_file, outdir / "js_active.txt", timeout, engagement_root))
     passive_r = stage.add(_run_gau_js(inscope_domain_file, outdir / "js_passive.txt", timeout, engagement_root))
+    targets_file.unlink(missing_ok=True)
 
     # Each tool's own file above stays raw/unfiltered (Rule 1 fidelity). The
     # merge that everything downstream actually scans drops known vendor/CDN
@@ -611,6 +668,9 @@ def run_stage6(
     stage.outputs["js_live"] = live_r.outfile
 
     stage.add(_run_jsleak(live_r.outfile, outdir / "jsleak.txt", timeout, engagement_root))
+    client_side_r = stage.add(_scan_client_side_js(live_r.outfile, outdir / "client_side_signals.txt", timeout, engagement_root))
+    if client_side_r.outfile:
+        stage.outputs["client_side_signals"] = client_side_r.outfile
 
     # Automatic .map / minified handling: recover original source from any
     # source map we can find, then js-beautify whatever's left unmapped —

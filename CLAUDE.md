@@ -62,14 +62,23 @@ below are still the authoritative spec the code was built to match:
     (`http_probe.py` also emits `framework_map.txt`, a merge of httpx
     `-tech-detect`, a passive `-a 1` whatweb pass and knowledge.py's own
     passive-signature profiles — the framework fingerprint Stage 10 grades
-    against and builds per-stack test plans from)
+    against and builds per-stack test plans from; also emits
+    `subdomain/security_headers.json` — CSP/cookie/OAuth signal for the
+    Attack Surface Map tab, from that same per-host GET, no new requests)
   - `web_discovery.py` / `js_analysis.py` / `screenshots.py` — Stage 5 / 6 / 7
+    (`js_analysis.py` also emits `JS/client_side_signals.txt` — postMessage/
+    Web Storage token signals for the Attack Surface Map tab)
+  - `parameters.py` / `attack_surface.py` — Stage 6b / 6c (`attack_surface.py`
+    is the one place in the default pipeline that sends new active traffic
+    beyond what Stages 2/4/5 already send — a GET-only, anonymous-access
+    probe per discovered API endpoint; see its own CLAUDE.md section)
   - `cloud_assets.py` / `service_checks.py` — Stage 8 / 9 (the old Stage 10
     OSINT/email-gathering module was removed during the redesign)
     (`service_checks.py` also runs three native zero-dependency probes in the
     same style as the external tools: git-exposure check, deser/JWT cookie
     fingerprint, clickjacking PoC generation)
-  - `grading.py` — Stage 10 attack-vector scoring
+  - `grading.py` — Stage 10 attack-vector scoring (also reads Stage 6c's
+    `Loot/api_endpoints.json` for one narrow escalation, see Stage 6c)
   - `dns_info.py` / `whois_info.py` — leftover from the old generic pipeline, no
     longer called by the real Stage 1–11 pipeline
 - `report/` — `generator_v2.py` + `templates/report_v2.html.j2` render the tabbed
@@ -243,6 +252,51 @@ below are still the authoritative spec the code was built to match:
 - Stage 3 adds every `scope.txt` address (ranges up to 4096) to
   INSCOPE_subdomain_ip.txt for port scanning.
 - Still open: web checks only use 80/443, not alternate ports.
+- **Bug found/fixed via Northstar testbed real-run validation (2026-12-30)**: a
+  bare-IP-only scope (`-S scope.txt`, no `-WS`/`-MD` at all) produced a
+  completely empty `all_domain.txt` — every Stage 1 source (subscraper,
+  subfinder, urlscan, github-subdomains, dnsx-ptr, bruteforce) only ever
+  discovers *hostnames*, and the old seed line only pulled from
+  `Scope.web_suffixes` (domains), never `scope.txt`'s IPs. Result: Stage 2's
+  httpx had nothing to probe, `alive_domain.txt`/`INSCOPE_domain.txt` stayed
+  empty, and every web-facing stage (5, 6, 6b, 6c, 7, Stage 9's web checks)
+  silently skipped even though Stage 4's port scan correctly found the IP's
+  open ports. Fixed in `modules/subdomains.py::run_stage1()` by seeding
+  `all_domain.txt` from `scope.scope_ips()` (same capped CIDR-expansion
+  already used by Stage 3) in addition to `web_suffixes`, so a bare IP in
+  scope.txt now gets probed by httpx like any discovered hostname.
+- **Second bug found/fixed the same way**: Stage 5/6's web checks only ever
+  tried a bare INSCOPE_domain.txt hostname on the implicit default port, so
+  a non-standard-port app (this testbed's `:40000`) was invisible to katana/
+  ffuf/cariddi/gau even with `--extra-ports` set (that flag only reached
+  Stage 2/4). Fixed by adding `runner.resolve_base_url(host, timeout,
+  extra_ports)` — tries https/http on the bare host, then the same pair on
+  each `--extra-ports` port, returns the first reachable base URL — and
+  wiring it into `web_discovery.run_stage5()` and `js_analysis.run_stage6()`
+  to build a resolved targets list before crawling, instead of handing raw
+  hostnames to every tool. `modules/service_checks.py`'s existing
+  `_resolve_base_url()` (Stage 9) is the same pattern pre-dating this fix;
+  not yet consolidated onto the shared helper or given `extra_ports` support
+  — still open.
+- **Third bug found/fixed, more fundamental**: katana hung for the full
+  180s timeout on every run, even once pointed at the right port —
+  confirmed harmless when run detached (`< /dev/null`, nohup+disown:
+  completes in ~300ms, finds the whole site) but hung indefinitely whenever
+  it inherited the pipeline process's own stdin. `subprocess.run()` calls
+  that don't pass `input=` inherit the parent's stdin by default; over SSH
+  (or any non-interactive/non-TTY launch of `undertow.py`) that stdin isn't
+  a real terminal and katana — unlike gau/cariddi/ffuf, which already pass
+  `input=`/need no stdin — blocks waiting on it. Fixed by adding
+  `stdin=subprocess.DEVNULL` to both katana `subprocess.run()` calls
+  (`web_discovery._run_katana()`, `js_analysis._run_katana_js()`). naabu
+  (Stage 4) shows the identical "timeout after 180s" signature on every
+  run so far and is suspected to have the same root cause, but hasn't been
+  fixed yet — Stage 4 already has nmap/smap as working fallbacks so it
+  wasn't blocking XSS triage; worth the same `stdin=subprocess.DEVNULL`
+  fix in `modules/ports.py` when that stage gets its own attention. Every
+  other bare `subprocess.run()` call site across `modules/` that neither
+  passes `input=` nor `stdin=` carries the same latent risk and hasn't been
+  audited yet.
 
 ## Report design notes
 
@@ -283,6 +337,102 @@ brute-forces at most 50 URLs per host in batches of 10 (GET, plus POST only for
 POST-form actions), with `--disable-redirects`. Static files and
 logout/delete-style paths are never brute-forced. Wordlist: collected names +
 `wordlists/params.txt`. gf triage moved here from Stage 5.
+
+## Stage 6c — Attack Surface Mapping (added 2026-12-30)
+
+`modules/attack_surface.py`, after Stage 6b. Builds the report's new "Attack
+Surface Map" tab: Authentication (OAuth/SSO provider, session cookie/JWT
+shape, CSP), API Endpoints (inventory + a real anonymous-access probe), and
+Client-Side (JS frameworks, postMessage handlers, localStorage/
+sessionStorage token usage). Not a vuln-grading stage itself — it feeds the
+new tab directly, and `modules/grading.py` separately reads its one output
+file for a single, narrow escalation (see below). Mostly passive synthesis
+of data Stages 2/6 already collect, except the endpoint auth-probe, which
+is new active traffic — scoped deliberately narrow (see rules below) rather
+than skipped outright, per the explicit design choice to add it.
+
+- **Authentication + CSP (Stage 2, no new requests)**: `http_probe.py`'s
+  existing one-GET-per-alive-host pass (`_native_profile_pass`, already
+  there for `FRAMEWORK_PROFILES` matching) now also captures, from that
+  exact same response: `Content-Security-Policy` header presence/policy,
+  Secure/HttpOnly/SameSite flags per `Set-Cookie` plus a JWT-shape check
+  (three dot-separated base64url segments), and which OAuth/SSO provider(s)
+  the homepage federates to (`knowledge.OAUTH_SIGNATURES` over the same
+  headers+body already in hand). Written to `subdomain/security_headers.json`.
+  MFA has no passive signal at all and isn't inferred — the report says so
+  explicitly rather than guessing.
+  **Real bug found via unit-testing before this ever touched a live site**:
+  the first cookie-flag pass checked `"secure" in raw_line.lower()` against
+  the *whole* raw `Set-Cookie` line — a cookie literally named
+  `insecure_cookie` (its NAME, not the absent attribute) false-positived the
+  Secure flag, since the substring "secure" sits right there in the name.
+  Fixed by splitting the line on `;` first and checking only the attribute
+  tokens (`parts[1:]`) for an exact `secure`/`httponly` match, never the
+  name=value part. Caught by a direct unit test built specifically to probe
+  this (a cookie named `insecure_cookie` plus one named
+  `httponly_named_cookie` as companion traps) before any real engagement run
+  could have hit it.
+- **Client-side JS signal scan (Stage 6, one more native pass, no new
+  tool)**: `js_analysis._scan_client_side_js()`, after jsleak, over every
+  live JS URL in `JS/js_live.txt` (capped at 200) — a plain GET + regex pass
+  (`knowledge.CLIENT_SIDE_JS_PATTERNS`), not an external tool. Flags
+  `postmessage_handler` (an `addEventListener("message", ...)` with no
+  visible origin check is a classic DOM-based trust issue) separately from
+  `postmessage_origin_check` (a nearby `event.origin`/`.origin ===` check —
+  presence only; a regex can't confirm the check actually gates the
+  handler's action, so this is reported as a signal for manual review, not
+  a verdict) and `localstorage_token_write`/`_read`/`sessionstorage_token`
+  (a token kept in Web Storage instead of an HttpOnly cookie is readable by
+  any same-origin XSS, raising the stakes of an otherwise "just" XSS
+  finding). Output: `JS/client_side_signals.txt`. Unit-tested directly
+  (mocked HTTP responses, no real server needed) against a safe script, an
+  unchecked postMessage handler, a checked one, and a localStorage token
+  write — all four classified correctly, including telling the checked
+  handler apart from the unchecked one.
+- **API endpoint inventory + anonymous-access probe (new active check,
+  explicitly scoped)**: every (path, method) pair from `Loot/arjun.txt` +
+  `Loot/params.txt`, deduped, capped at 75. **GET only** — a POST endpoint
+  is never anonymously probed here (arjun only confirms a *parameter name*
+  exists for a POST action, never a safe request body to send, and some
+  POST actions aren't idempotent); POST rows are recorded as `not_tested`
+  with that reason stated, same honesty-over-guessing discipline as every
+  other stage. Logout/delete-style paths (`parameters.RISKY_PATH_RE`, the
+  same denylist Stage 6b already uses for arjun itself) are skipped the
+  same way. Each remaining GET gets exactly one anonymous request (no
+  cookies, no stored auth, redirects NOT auto-followed — the 3xx + Location
+  header IS the classification signal, auto-following it would trade that
+  clean signal for the destination page's own 200 body), classified into a
+  definitive `auth_required`: `yes` (401/403, or a redirect whose Location
+  looks like a login/SSO path), `no` (a real 200 that doesn't itself look
+  like a login page), `unclear` (ambiguous — a ambiguous redirect, a 5xx),
+  or `not_tested` (POST / risky-path, never a guess). Output:
+  `Loot/api_endpoints.json` + `.txt`.
+  **Validated against a synthetic 5-endpoint local test server** (public
+  200, a properly-401'd admin endpoint, a properly-redirect-to-login
+  endpoint, a "returns real data with zero auth signal" endpoint at a
+  sensitive-sounding path, and a signature-less 500) plus one POST
+  candidate — every verdict classified correctly on the first run, no bugs
+  found in this part.
+- **`modules/grading.py`'s one narrow escalation**: `_grade_attack_surface()`
+  reads `Loot/api_endpoints.json` and escalates to a graded (medium,
+  "access" vtype) finding only when `auth_required == "no"` AND the path
+  matches a sensitive-looking-name regex (admin/internal/account/config/
+  etc.) — kept at medium, not higher, and the rationale says explicitly
+  that the path name is suggestive, not proof, since plenty of apps have
+  an intentionally public `/api/...` endpoint that happens to share a
+  keyword. Validated: on the same synthetic test server, the sensitive
+  `/internal/debug` (no-auth, real data) escalated; the equally-no-auth but
+  non-sensitive `/api/public` correctly did not.
+- **Report integration**: new "Attack Surface Map" tab in
+  `report_v2.html.j2` (`generator_v2._attack_surface_map()`), between
+  Active Verification and Recon Detail — Authentication table, API
+  Endpoints table (Auth Required badge: green=yes/amber=no/gray=not-tested
+  or unclear), and a Client-Side summary table. Every section has its own
+  definitive empty state (Stage 6c not run vs. ran-with-zero-endpoints vs.
+  no homepage data captured) rather than one generic "no data" message.
+  Render-tested against both `output/example_engagement/` (full data
+  present) and a bare test engagement with none of Stage 2/6/6c's new
+  files at all (every empty-state path renders cleanly, no Jinja errors).
 
 ## Stage 7 — Screenshots
 
@@ -463,6 +613,263 @@ local temp-file paths at a fixed width, occasionally truncating the prefix
 (e.g. "fied/<hash>.js" instead of "beautified/<hash>.js"); URL-sourced
 findings are unaffected. Not worth a second full semgrep invocation with
 --json just to fix a label on local-file results.
+
+## verify/ — active vulnerability verification (separate from the pipeline)
+
+`verify/` holds standalone, explicitly-invoked scripts that send real payloads
+to prove a `Loot/vuln_candidates/` entry is actually exploitable, pointed by
+hand at an already-completed engagement folder (`python3 verify/xss.py
+<engagement_folder>`). This is **not** part of `run_pipeline()` and
+`modules/grading.py` never calls into it.
+
+**Why this doesn't contradict absolute rule 5.** Rule 5 says gf-matched
+candidates are manual-verification-only and never auto-exploited — that rule
+governs the *default pipeline and the graded report*: a normal/`--recon-only`/
+`--scan` run never fires a single payload on its own, and `verify/`'s output
+never feeds the Attack Vectors tab. `verify/` is the deliberate, opt-in tool a
+human reaches for *after* that default run finishes, to do the "manual
+verification" rule 5 requires — now with the engagement's own recon output
+(candidate URLs, arjun-confirmed params, discovered param names) already
+assembled for it, instead of starting from zero in Burp. Running it is an
+exploitation action, not a recon action — confirm the engagement's
+authorization actually covers active testing before pointing it at a real
+client target.
+
+- `verify/common.py` — shared engine: an independent copy of the scope
+  re-check (`INSCOPE_domain.txt`, re-verified per candidate regardless of
+  which upstream file it came from — never assume a candidate file already
+  enforced scope), `load_candidates()` (merges `Loot/vuln_candidates/<class>.txt`
+  + `Loot/arjun.txt` + `Loot/params.txt`, deduped, each tagged by source for
+  confidence triage), and `set_param()`/`random_marker()` URL helpers.
+- `verify/xss.py` — first vuln class. Two-stage per candidate: (1) a single
+  request with a marker + 8 tagged probe characters (`< > " ' \` / ( )`)
+  classifies the reflection context (html body / attribute, double- or
+  single-quoted / JS string / HTML comment — the latter two plus unquoted
+  attributes are conservatively punted to `needs_manual_review` rather than
+  guessed) and which characters survive raw vs. encoded, giving a first
+  verdict with zero attack-looking traffic; (2) only for contexts that
+  warrant it, a battery of 15 filter-bypass payloads + 15 event-handler
+  payloads (plus a small JS-string-specific set using the unicode-escape and
+  trailing-backslash techniques) is sent, each checked for exact,
+  marker-bounded reflection. Output: `Loot/xss_verification.txt` + `.json`
+  in the target engagement folder, plus `Loot/xss_screenshots/` for
+  confirmed GET findings (see browser confirmation below).
+  **"Confirmed" requires verified mutation evidence, never the char-probe
+  verdict alone** (`classify_confirmed()`): the per-character probe only
+  proves individual characters pass raw, not that an assembled, recognizable
+  payload survives a keyword/signature filter layered on top — an early
+  version trusted `reflected_unescaped_exec` directly and would have handed
+  back a PoC containing the literal word "script" against a filter that
+  strips exactly that keyword. Fixed by giving every mutation battery
+  (including the JS-string one) a `"plain"` baseline entry equal to the
+  naive direct payload, and only ever classifying "confirmed" off a
+  mutation that actually reflected intact — the WAF-simulation test in the
+  offline harness (below) is what caught this.
+  **Real browser execution confirmation** (`browser_verify()`, GET findings
+  only): a headless Chromium (via Selenium, explicit `chromium`/
+  `chromedriver` binary paths — `selenium-manager`'s auto-resolution fails
+  offline, and Kali's `python3-playwright` apt package ships without its
+  Node driver, `cli.js` missing, so Playwright isn't usable here) navigates
+  to the PoC URL and watches for the payload's own `alert()` to actually
+  fire, which is real proof of execution, not just "the server didn't
+  transform the text" — screenshot saved either way as evidence.
+  **Bug found and fixed during offline validation** (local test server
+  covering every context: safe/exec × body/attribute/JS-string, an unquoted
+  attribute, and a naive keyword-stripping filter, run before ever touching
+  a real target): the mutation "reflected intact" check was a plain
+  substring test, which falsely reported a bypass whenever the server's own
+  correct escaping just inserted a character next to ours (e.g. doubling a
+  backslash before a quote) — our shorter payload stayed trivially contained
+  inside the longer, safely-escaped string. Fixed by wrapping every mutation
+  payload in unique left/right markers and requiring an exact match of
+  marker+payload+marker, so any inserted or removed character anywhere
+  nearby breaks the match instead of passing.
+  **Bug found and fixed against a real target** (Google's public
+  `xss-game.appspot.com` Level 1 training site — see validation note below):
+  `browser_verify()` checked for the alert immediately after `driver.get()`
+  returned, but `get()` can return before the page's own `<script>` has
+  actually executed, so the check raced the payload and reported
+  `NoAlertPresentException` on a genuinely confirmed finding — the dialog
+  then blocked `save_screenshot()` moments later
+  (`UnexpectedAlertPresentException`), which is itself proof it fired. Fixed
+  by polling for the alert for up to ~3s after navigation, and treating an
+  `UnexpectedAlertPresentException` during the screenshot step as a second
+  chance to detect and accept it rather than a plain failure.
+  **End-to-end validation with zero hand-fed candidates**: built a minimal
+  engagement folder (just `subdomain/INSCOPE_domain.txt` — skipping Stages
+  1-4, which don't apply to a single known-live app) and ran real Stage 5
+  (`modules.web_discovery.run_stage5`) and Stage 6b
+  (`modules.parameters.run_stage6b`) directly against
+  `xss-game.appspot.com` Level 1, then `verify/xss.py` against the result —
+  the pipeline's own crawl (`gau` pulled years of real historical attack
+  traffic against this well-known public target) and `gf` triage found the
+  real `query` parameter on their own, and `verify/xss.py` both confirmed
+  and browser-fired it, closing the loop from raw target to a
+  browser-proven, screenshotted finding in the report with no manual
+  candidate seeding.
+- `verify/sqli.py` — the SQLi sibling, second vuln class built. Same
+  invocation pattern (`python3 verify/sqli.py <engagement_folder>`), same
+  `common.py` engine (`load_candidates(root, "sqli", hosts)`, `set_param`,
+  scope re-check per request), same output convention
+  (`Loot/sqli_verification.txt` + `.json`, same row shape as XSS plus
+  technique / db_engine_guess / timing_delta_s). Three escalation tiers per
+  candidate, cheapest and lowest-noise first — never a blind payload dump —
+  and read-only by design (no UNION extraction, no stacked writes):
+  - Tier 1 error-based: five single-char breakout probes (', ", `, ), \)
+    appended to the param's existing (or synthetic) base value, one request
+    each. A probe hits when the response carries a known DB error signature
+    (table modelled on sqlmap's errors.xml: MySQL, PostgreSQL, MSSQL, Oracle,
+    SQLite + engine-unidentifiable generic text) that the clean baseline
+    never showed and that isn't our own payload echoed back. Confirmed only
+    when the identical probe reproduces the signature on a second request
+    AND a non-quote control (base + "!") stays clean — so a one-off app crash
+    or a generic errors-on-anything page can't confirm. The classic `''`
+    "repair" is sent too but is supporting info only, never a gate
+    (**design trap avoided**: on genuinely vulnerable string-context
+    endpoints `base''` ALSO errors in MySQL/MSSQL — `'1'''` tokenizes as two
+    adjacent string literals — so requiring it clean would reject real
+    findings).
+  - Tier 2 boolean-based blind: true/false condition pairs compared as a
+    genuine three-way (baseline/true/false) over difflib similarity (0.98
+    threshold — deliberately NOT content-length equality, so a page that
+    echoes the search term or rotates a CSRF token doesn't false-positive;
+    a real row-set flip lands well below it). Confirmed only when the
+    divergent false leg reproduces on a resend. AND-based pairs carry
+    confirmation (per the SQLi cheatsheet: OR-true *widens* the row set
+    whenever >1 row matches, so an OR pair can never satisfy the
+    true==baseline leg the three-way requires); OR-pair inverse signals
+    (false==baseline, true diverges) go to needs_manual_review, never
+    confirmed — the divergence leg can have innocent causes (e.g. a WAF
+    page on one payload variant).
+  - Tier 3 time-based blind, last resort (`--no-time` skips; slow/noisy):
+    sleep vs zero-delay control per dialect (MySQL SLEEP / MSSQL WAITFOR /
+    PostgreSQL), confirmed only across ≥2 repeat samples EACH ≥90% of the
+    requested delay AND ≥2x the slower of control/baseline timing.
+    **Methodology bug caught during design, before it could become a silent
+    detection hole**: the widely copy-pasted `' || pg_sleep(5)-- -` Postgres
+    form never sleeps on real PostgreSQL — pg_sleep() returns void and
+    `'x' || void` is an immediate "operator does not exist" type error, no
+    delay. Corrected to the working subquery form
+    `' AND (SELECT 1 FROM pg_sleep(5))-- -`, and that type-error string was
+    added to tier 1's PG signatures so strict-PG deployments at least
+    surface via the error tier.
+  - Offline-validated against a fresh local stdlib `http.server` harness
+    (the xss.py one is long gone): a clearly-vulnerable error-based
+    endpoint (MySQL), a boolean-blind endpoint, a time-only endpoint, a
+    POST/MSSQL login endpoint — and a parameterized-equivalent
+    FALSE-POSITIVE TRAP that echoes the param into a large page (every
+    response is length-different, which naive length-diff tools would
+    flag; similarity correctly returns no_signal). Refusal paths tested
+    the same way, none confirmed: OR-shape-only signal, jitter
+    (three-way seen once, false leg didn't stay divergent on resend),
+    one-off DB error (didn't reproduce), and a 500-without-signature
+    endpoint — landing in needs_manual_review / anomalous_no_signature.
+    Every confirmed PoC one-liner was replayed fresh (shlex-split + direct
+    argv, exactly how bash on Kali would run it) and reproduced its signal
+    standalone; the boolean PoC deliberately uses the FALSE payload so a
+    human sees the page flip next to the plain URL. No browser tier exists
+    for SQLi (no DOM to watch fire) — the reproduce / three-way / repeat
+    discipline is what replaces it, which is why nothing is ever confirmed
+    off a single sample.
+  - Report integration: `_sqli_verification()` in
+    `report/generator_v2.py` (same definitive not_run / ran_no_confirmed /
+    ran_confirmed pattern as XSS) plus a parallel SQLi block on the Active
+    Verification tab following the XSS `<details>` panel style; review
+    rows render in their own collapsible panel. Render-tested against all
+    three loader states on a temp copy of `output/example_engagement/`.
+  - Harness-infrastructure note (Windows host quirk, not a tool bug):
+    killing the background test server's *wrapper* process orphaned the
+    python child still holding port 8767, and `http.server`'s
+    `allow_reuse_address` let a second server bind the same port anyway —
+    the stale original kept answering while the new endpoints 404'd.
+    Symptom to remember: harness edits that don't take effect. Fix:
+    `netstat -ano` for every PID on the port, `taskkill` each.
+- **Independent offline validation of `verify/sqli.py`** (separate review
+  pass, after the file was built): a synthetic `http.server` harness
+  (7 endpoints covering every tier plus every refusal path -- real
+  error-based, real boolean-blind, real time-based, a safe/parameterized
+  trap with a realistic-sized page + reflected param + rotating csrf
+  token, an OR-only inverse-shape endpoint, a one-off/flaky DB error, and a
+  generic 500-with-no-signature endpoint) confirmed every tier's confirm
+  and every tier's refusal path behaves correctly: error/boolean/time all
+  confirm on genuinely vulnerable endpoints with correct engine guesses and
+  working PoC curls; the safe trap, the one-off error, the OR-only
+  inverse-shape signal, and the signature-less 500 all correctly stop short
+  of "confirmed" (the OR-only case lands in `needs_manual_review`, exactly
+  per its documented report-grade-not-confirmation-grade design, and was
+  seen to do so even on a genuinely safe endpoint purely from rotating-token
+  jitter crossing the similarity threshold by chance -- an accepted,
+  documented tradeoff since it never escalates past `needs_manual_review`).
+  **Real bug found and fixed by this validation**: tier 3 (time-based) only
+  ever sent quoted (string-context) sleep payloads for all three dialects,
+  unlike tier 2 (boolean) which has both `_quoted` and `_numeric` suffix
+  variants for exactly this reason. A quoted payload breaks on its own
+  stray quote before ever reaching `SLEEP()`/`WAITFOR`/`pg_sleep()` in a
+  numeric-context param (`WHERE id=<value>`, no app-side quotes) --
+  confirmed via a synthetic numeric-context time-based endpoint that
+  `time_payload_pairs()` missed entirely (`no_signal` on a genuinely
+  vulnerable target) before the fix. Fixed by adding a `_numeric` suffix
+  variant per dialect (unquoted sleep/control pair), mirroring
+  `BOOL_PAIRS`' and_quoted/and_numeric split; `db_engine_guess` strips the
+  `_numeric` suffix for the engine name while `evidence_name` keeps the
+  full dialect label for context. Re-tested after the fix: the numeric
+  endpoint now confirms correctly, and the original quoted-context `/time`
+  endpoint still confirms too (no regression).
+- **Per-finding PoC folders + standalone PoC HTML (added 2026-12-30)**:
+  every CONFIRMED finding (both `xss.py` and `sqli.py`) now also gets its
+  own folder, `Loot/verification/<vclass>/<NNN>_<host>_<param>/`
+  (`common.finding_folder()`), holding that finding's own `poc.html` (a
+  professional, self-contained PoC document -- inline CSS, no external
+  assets besides a `screenshot.png` sitting next to it where one was
+  captured) alongside `screenshot.png` itself. This is additive: the
+  aggregate `Loot/xss_verification.json`/`.txt` and
+  `Loot/sqli_verification.json`/`.txt` at the engagement root are
+  unchanged and still the source grading.py/the report read from; each
+  row there now also carries `poc_html`/`screenshot` pointing into its
+  finding folder. `common.py` gained the shared pieces: `CHROMIUM_BINARIES`/
+  `CHROMEDRIVER_BINARIES`/`find_binary()`/`browser_available()` (moved out
+  of `xss.py`, which now imports them), `browser_screenshot()` (a plain
+  navigate-and-screenshot capture with no alert/dialog handling, used by
+  `sqli.py` -- unlike `xss.py`'s own richer `browser_verify()`, there's no
+  DOM execution to watch fire for SQLi, the screenshot is just visual
+  proof of the response a PoC request produces), `finding_folder()`, and
+  `render_poc_html()`/`POC_HTML_TEMPLATE` (the shared template renderer;
+  callers must html.escape() any attacker-controlled text themselves
+  before passing it in, since `poc_block`/`evidence_block` often need to
+  carry real unescaped markup).
+  **xss.py's PoC page is live, functioning markup, not inert sample code**:
+  a GET finding embeds a visible `<iframe>` pointing at the confirmed PoC
+  URL (payload executes in the iframe, in the target's own origin); a POST
+  finding auto-submits a hidden form into a hidden, off-screen `<iframe>`
+  via `target=`. **Design bug caught and fixed before it shipped**: the
+  first version used `window.location = "<poc url>"` for GET (a real
+  redirect) -- that navigates the whole tab away immediately, before a
+  reader (or the intended victim) ever sees the page's own Description/
+  Impact/Steps text, defeating the point of a readable PoC document
+  entirely. Fixed by switching to the iframe approach, which also matches
+  how real public XSS PoC pages are normally built (keeps the document
+  visible while still demonstrating execution in place).
+  **sqli.py's PoC page is reference text, not live code** (there's no DOM
+  to drive): the "Proof of Concept" section is the PoC curl command plus
+  the actual confirming evidence (DB error text snippet / true-vs-false
+  three-way description / timing delta), shown in a `<pre><code>` block --
+  opening the file never sends a request on its own.
+  **Bug found via direct unit-testing of `xss.py`'s `build_poc_html()`
+  before ever running it live** (called directly with synthetic GET and
+  POST candidates, mirroring every other `verify/` script's offline-first
+  discipline): the POST branch left `severity` unset (only the
+  `browser_confirmed` GET branch assigned it), raising `UnboundLocalError`
+  the first time a POST finding tried to render its PoC page. Fixed by
+  giving the `else` branch its own `severity = "High"` assignment. Caught
+  immediately because the unit test exercised both the GET and POST paths
+  before any real engagement run could have hit it.
+- Not yet built: the rest of the `vuln_candidates/`
+  classes (lfi, ssrf, redirect, idor, rce, ssti, debug_logic), POST-finding
+  browser confirmation (current `browser_verify()` is GET-only — a POST PoC
+  can't be replayed by a plain page navigation), and no grading.py
+  integration yet (the JSON output is shaped for that, but a human still
+  reviews `verify/`'s own output before anything becomes a reported
+  finding).
 
 ## Next session
 

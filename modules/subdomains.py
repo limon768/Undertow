@@ -308,8 +308,15 @@ def run_stage1(
 
     # 1A + 1B merged
     all_domain = runner.merge_dedupe([all_passive, all_active], outdir / "all_domain.txt")
-    # Names the client put in scope are probed even when no source reports them.
-    seeds = Scope.from_engagement(engagement_root).web_suffixes
+    # Names/addresses the client put in scope are probed even when no source
+    # reports them. A bare-IP-only scope.txt (no -WS/-MD domain at all) would
+    # otherwise never get a single candidate into all_domain.txt, since every
+    # other source here only ever discovers hostnames — leaving every web
+    # stage downstream (Stage 2 onward) with nothing to probe even though
+    # Stage 4's port scan still finds the IP's open web ports.
+    scope = Scope.from_engagement(engagement_root)
+    listed_ips, _too_large = scope.scope_ips()
+    seeds = scope.web_suffixes + listed_ips
     runner.write_lines(all_domain, sorted(set(runner.read_lines(all_domain)) | set(seeds)))
     stage.outputs["all_domain"] = all_domain
 

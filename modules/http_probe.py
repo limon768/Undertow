@@ -64,14 +64,52 @@ def _format_alive_line(host: str, status: str, title: str, ip: str) -> str:
     return f"{host} [{status}] [{' '.join(str(title).split())}] [{ip}]"
 
 
-def _native_profile_pass(host_url: dict[str, str], stage: StageResult) -> dict[str, list[str]]:
+def _cookie_flags(resp) -> list[dict]:
+    """Secure/HttpOnly/SameSite flags per Set-Cookie, plus a crude JWT-shape
+    check (three dot-separated base64url segments) -- the Attack Surface
+    Map's 'session management: cookie/JWT' row. requests' cookiejar drops
+    the raw flags, so this re-walks the raw Set-Cookie header values."""
+    import re as _re
+    rows = []
+    for raw in resp.raw.headers.get_all("Set-Cookie", []) if hasattr(resp.raw.headers, "get_all") else []:
+        parts = raw.split(";")
+        name_val = parts[0]
+        name, _, value = name_val.partition("=")
+        name = name.strip()
+        if not name:
+            continue
+        # Attribute tokens only (parts[1:]), never the whole raw line -- a
+        # cookie literally NAMED "insecure_cookie" would otherwise false-
+        # positive the Secure flag via a plain substring search on parts[0].
+        attrs = [p.strip().lower() for p in parts[1:]]
+        jwt_like = bool(_re.match(r"^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$", value.strip()))
+        rows.append({
+            "name": name,
+            "secure": any(a == "secure" for a in attrs),
+            "httponly": any(a == "httponly" for a in attrs),
+            "samesite": next((p.split("=", 1)[1].strip() for p in parts[1:]
+                              if p.strip().lower().startswith("samesite=")), None),
+            "jwt_like": jwt_like,
+        })
+    return rows
+
+
+def _native_profile_pass(host_url: dict[str, str], stage: StageResult) -> tuple[dict[str, list[str]], dict[str, dict]]:
     """Passive signature pass over profile cookie/header/body markers — the
     complement to whatweb: whatweb's JSON log only exposes its plugin hits,
     while `FRAMEWORK_PROFILES` markers (laravel_session, authenticity_token,
     __NEXT_DATA__, whitelabel error pages...) are checked here directly from
     one GET per alive host (same harmless tier, plain HTML fetch). Fails
-    soft per host; returns {host: [profile labels]}."""
+    soft per host; returns ({host: [profile labels]}, {host: auth_surface}).
+
+    auth_surface piggybacks on this exact same GET (no extra request) to
+    also capture the Attack Surface Map's Authentication-section raw
+    material: CSP presence/policy, cookie Secure/HttpOnly/SameSite/JWT-shape
+    flags, and which OAuth/SSO provider(s) the homepage federates to
+    (knowledge.OAUTH_SIGNATURES over the same headers+body already in hand).
+    """
     out: dict[str, list[str]] = {}
+    auth: dict[str, dict] = {}
     session = runner.http_session()
     for host, url in host_url.items():
         try:
@@ -81,14 +119,24 @@ def _native_profile_pass(host_url: dict[str, str], stage: StageResult) -> dict[s
         evidence_parts = [url]
         evidence_parts.extend(f"{k}: {v}" for k, v in resp.headers.items())
         evidence_parts.extend(resp.cookies.keys())
+        body_lower = ""
         try:
-            evidence_parts.append(resp.text[:30000].lower())
+            body_lower = resp.text[:30000].lower()
+            evidence_parts.append(body_lower)
         except Exception:
             pass
         matched = knowledge.match_profiles(" ".join(evidence_parts))
         if matched:
             out[host] = [f"{p.label}" for p in matched]
-    return out
+
+        csp = resp.headers.get("Content-Security-Policy") or resp.headers.get("Content-Security-Policy-Report-Only")
+        haystack = f"{url} {body_lower} " + " ".join(f"{k}:{v}" for k, v in resp.headers.items())
+        oauth = sorted({name for name, rx in knowledge.OAUTH_SIGNATURES if rx.search(haystack)})
+        auth[host] = {
+            "csp_present": bool(csp), "csp_policy": csp or "", "cookies": _cookie_flags(resp),
+            "oauth_providers": oauth,
+        }
+    return out, auth
 
 
 def _run_whatweb(host_urls: dict[str, str], outdir: Path, timeout: int, engagement_root: Path, stage: StageResult) -> dict[str, list[str]]:
@@ -182,7 +230,8 @@ def _merge_framework_parts(parts: list[str], additions: list[str]) -> list[str]:
     return merged
 
 
-def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 300) -> StageResult:
+def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 300,
+               extra_ports: str = "") -> StageResult:
     """Probe every host in all_domain.txt and write alive_domain.txt + login_endpoints.txt."""
     outdir = engagement_root / "subdomain"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -214,10 +263,11 @@ def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 3
         stage.add(ToolResult(tool="httpx", ran=False, error="every host matched out-of-scope.txt"))
         return stage
 
+    web_ports = EXPANDED_WEB_PORTS + ("," + extra_ports if extra_ports else "")
     try:
         proc = subprocess.run(
             [
-                runner.httpx_bin(), "-p", EXPANDED_WEB_PORTS, "-title", "-sc", "-ip",
+                runner.httpx_bin(), "-p", web_ports, "-title", "-sc", "-ip",
                 "-tech-detect", "-web-server", "-json", "-silent",
                 "-timeout", "5", "-retries", "0", "-threads", "100",
             ],
@@ -268,7 +318,8 @@ def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 3
     ww_techs = _run_whatweb(host_url, outdir, timeout, engagement_root, stage)
     # ... plus the native passive-signature pass over profile cookie/header/
     # body markers, which works from one GET per host with zero extra deps.
-    native_labels = _native_profile_pass(host_url, stage)
+    # The same GET also fills in auth_surface (CSP/cookie/OAuth) below.
+    native_labels, auth_surface = _native_profile_pass(host_url, stage)
 
     framework_lines = []
     for host in sorted(set(host_techs) | set(host_webserver) | set(ww_techs) | set(native_labels)):
@@ -303,6 +354,12 @@ def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 3
     if login_lines:
         runner.write_lines(login_file, sorted(login_lines))
         stage.outputs["login_endpoints"] = login_file
+
+    if auth_surface:
+        security_headers_file = outdir / "security_headers.json"
+        security_headers_file.write_text(json.dumps(auth_surface, indent=2), encoding="utf-8")
+        stage.add(ToolResult(tool="security-headers", ran=True, outfile=security_headers_file, lines=len(auth_surface)))
+        stage.outputs["security_headers"] = security_headers_file
 
     return stage
 

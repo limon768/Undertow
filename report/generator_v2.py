@@ -342,6 +342,144 @@ def _cloud_status(root: Path) -> str:
     return "not_run"
 
 
+def _xss_verification(root: Path) -> dict:
+    """verify/xss.py's output, if a human ran it against this engagement.
+    Not part of the default pipeline -- see CLAUDE.md's verify/ section --
+    so 'not_run' here just means that separate, opt-in tool was never
+    pointed at this folder, not that anything failed."""
+    f = root / "Loot" / "xss_verification.json"
+    if not f.exists():
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+
+    confirmed = []
+    for r in rows:
+        if not r.get("confirmed"):
+            continue
+        shot_path = root / r["screenshot"] if r.get("screenshot") else None
+        data_uri = ""
+        if shot_path and shot_path.exists():
+            try:
+                data_uri = "data:image/png;base64," + base64.b64encode(shot_path.read_bytes()).decode("ascii")
+            except OSError:
+                data_uri = ""
+        confirmed.append({**r, "screenshot_data_uri": data_uri})
+
+    review = [r for r in rows if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _sqli_verification(root: Path) -> dict:
+    """verify/sqli.py's output, if a human ran it against this engagement.
+    Mirrors _xss_verification()'s definitive status pattern. There is no
+    DOM/execution to watch fire (confirmation rests on the tool's own
+    reproduce / three-way / repeat discipline, not a browser), but a GET
+    finding does get a plain evidentiary screenshot of the PoC request's
+    response (common.browser_screenshot() in sqli.py) -- embedded the same
+    way xss.py's execution screenshots are."""
+    f = root / "Loot" / "sqli_verification.json"
+    if not f.exists():
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+
+    confirmed = []
+    for r in rows:
+        if not r.get("confirmed"):
+            continue
+        shot_path = root / r["screenshot"] if r.get("screenshot") else None
+        data_uri = ""
+        if shot_path and shot_path.exists():
+            try:
+                data_uri = "data:image/png;base64," + base64.b64encode(shot_path.read_bytes()).decode("ascii")
+            except OSError:
+                data_uri = ""
+        confirmed.append({**r, "screenshot_data_uri": data_uri})
+
+    review = [r for r in rows
+              if not r.get("confirmed")
+              and r.get("verdict") in ("needs_manual_review", "anomalous_no_signature")]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _attack_surface_map(root: Path) -> dict:
+    """Synthesizes the Attack Surface Map tab from Stage 2 (security_headers.json,
+    framework_map.txt), Stage 6 (client_side_signals.txt), and Stage 6c
+    (api_endpoints.json) -- a read-only summary view, no new data computed
+    here (Stage 6c's own anonymous-access probe already did the one new bit
+    of active work; grading.py separately escalates a sensitive-looking
+    no-auth endpoint into a graded finding -- this tab is the full picture,
+    not just what got graded)."""
+    auth_rows = []
+    sec_headers_file = root / "subdomain" / "security_headers.json"
+    if sec_headers_file.exists():
+        try:
+            auth_data = json.loads(sec_headers_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            auth_data = {}
+        for host in sorted(auth_data):
+            info = auth_data[host]
+            cookies = info.get("cookies") or []
+            session_kind = "JWT" if any(c.get("jwt_like") for c in cookies) else (
+                "cookie" if cookies else "none observed")
+            auth_rows.append({
+                "host": host,
+                "oauth_providers": info.get("oauth_providers") or [],
+                "csp_present": info.get("csp_present", False),
+                "csp_policy": info.get("csp_policy", ""),
+                "session_kind": session_kind,
+                "cookies": cookies,
+            })
+
+    client_side_signals: dict[str, list[str]] = {}
+    for line in runner.read_lines(root / "JS" / "client_side_signals.txt"):
+        label, sep, url = line.partition(": ")
+        if sep:
+            client_side_signals.setdefault(label, []).append(url)
+
+    frameworks = _load_frameworks_map(root)
+
+    endpoints: list[dict] = []
+    status = "not_run"
+    api_file = root / "Loot" / "api_endpoints.json"
+    if api_file.exists():
+        status = "ran"
+        try:
+            endpoints = json.loads(api_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            endpoints = []
+
+    return {
+        "status": status,
+        "auth_rows": auth_rows,
+        "postmessage_handlers": client_side_signals.get("postmessage_handler", []),
+        "postmessage_origin_checks": client_side_signals.get("postmessage_origin_check", []),
+        "localstorage_tokens": (client_side_signals.get("localstorage_token_write", [])
+                                + client_side_signals.get("localstorage_token_read", [])),
+        "sessionstorage_tokens": client_side_signals.get("sessionstorage_token", []),
+        "frameworks": frameworks,
+        "endpoints": endpoints,
+        "endpoints_no_auth": sum(1 for e in endpoints if e.get("auth_required") == "no"),
+    }
+
+
+def _load_frameworks_map(root: Path) -> dict[str, str]:
+    out = {}
+    for line in runner.read_lines(root / "subdomain" / "framework_map.txt"):
+        if " -> " not in line:
+            continue
+        host, _, fingerprint = line.partition(" -> ")
+        out[host.strip()] = fingerprint.strip()
+    return out
+
+
 def _screenshots(root: Path, max_images: int = 40) -> list[dict]:
     rows = []
     count = 0
@@ -474,6 +612,9 @@ def render_report_v2(engagement_root: Path, target: str, output_path: Path, *, v
         all_findings=findings,
         leaked_findings=leaked,
         recon=_recon_detail(engagement_root, vuln_scan),
+        xss_verification=_xss_verification(engagement_root),
+        sqli_verification=_sqli_verification(engagement_root),
+        attack_surface=_attack_surface_map(engagement_root),
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

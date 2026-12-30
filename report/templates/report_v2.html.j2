@@ -134,6 +134,9 @@
   td.rationale { color: var(--text-secondary); max-width: 280px; }
   td.stage-tag { color: var(--text-muted); white-space: nowrap; }
   code { background: var(--page-plane); padding: 1px 6px; border-radius: 4px; font-size: 11.5px; }
+  .poc-block { background: var(--page-plane); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  .poc-block code { background: none; padding: 0; }
+  .verify-shot { max-width: 100%; border: 1px solid var(--border); border-radius: 6px; margin-top: 6px; }
   tbody tr:hover { background: var(--page-plane); }
   .frow.hidden { display: none; }
 
@@ -182,6 +185,8 @@
     <button class="tab-btn active" data-page="dashboard">Dashboard</button>
     <button class="tab-btn" data-page="vectors">Attack Vectors</button>
     <button class="tab-btn" data-page="leaked">Leaked &amp; Sensitive Data</button>
+    <button class="tab-btn" data-page="verify">Active Verification</button>
+    <button class="tab-btn" data-page="surface">Attack Surface Map</button>
     <button class="tab-btn" data-page="recon">Recon Detail</button>
   </nav>
 </header>
@@ -319,6 +324,263 @@
       <div class="empty">No secrets, credentials, or publicly-listable data stores found this engagement.</div>
       {% endif %}
       <div class="scope-note">Candidate secrets found by jsleak that trufflehog couldn't verify as still live are included here but flagged unverified — confirm before treating as confirmed-exploitable.</div>
+    </div>
+  </section>
+
+  <section id="page-verify" class="page">
+    <div class="panel">
+      <h2>Active vulnerability verification</h2>
+      <div class="scope-note">Separate, explicitly-invoked tooling under <code>verify/</code> — a human runs these against a completed engagement folder after the fact; they are never part of the default pipeline and never feed the Attack Vectors tab's grading (see CLAUDE.md's "verify/" section). For XSS, "Confirmed" means the exact payload was verified landing byte-for-byte intact in a live response; "browser-confirmed" means a real headless browser actually fired it. For SQLi there is no browser tier (no DOM to watch fire) — "Confirmed" means the signal survived the tool's confirmation discipline: a DB error reproduced on an identical resend with a clean non-quote control, a boolean true/false/baseline three-way divergence re-verified on a resend, or a sleep payload delaying every repeat sample ≥ 2x its zero-delay control.</div>
+
+      {% if xss_verification.status == 'not_run' %}
+      <div class="empty">verify/xss.py was not run against this engagement.</div>
+      {% else %}
+      <h3>XSS — {{ xss_verification.confirmed|length }} confirmed of {{ xss_verification.tested }} candidate(s) tested</h3>
+
+      {% if xss_verification.confirmed %}
+        {% for f in xss_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge {{ 'critical' if f.browser_confirmed else 'high' }}">{{ 'Browser-confirmed' if f.browser_confirmed else 'Confirmed' }}</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Reflection context</th><td>{{ f.context }}</td></tr>
+              <tr><th>Evidence (which bypass worked)</th><td>{{ f.evidence_name }}</td></tr>
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <h4>Payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+
+            {% if f.browser_confirmed %}
+            <div class="scope-note">Real headless Chromium navigated to the PoC URL and the payload's own <code>alert()</code> actually fired — message: <code>{{ f.browser_message }}</code>.</div>
+            {% endif %}
+
+            {% if f.screenshot_data_uri %}
+            <h4>Screenshot</h4>
+            <img class="verify-shot" src="{{ f.screenshot_data_uri }}" alt="XSS PoC screenshot for {{ f.url }}">
+            {% elif f.method == 'POST' %}
+            <div class="scope-note">POST-delivered finding — this version doesn't drive a browser POST, so no screenshot/execution proof beyond the curl PoC above.</div>
+            {% endif %}
+
+            {% if f.chars %}
+            <h4>Character probe</h4>
+            <div class="scope-note">{% for c, v in f.chars.items() %}<code>{{ c }}</code>={{ v }}&nbsp; {% endfor %}</div>
+            {% endif %}
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/xss.py ran — {{ xss_verification.tested }} candidate(s) tested, no confirmed XSS this engagement.</div>
+      {% endif %}
+
+      {% if xss_verification.review %}
+      <details class="panel">
+        <summary><h2>Needs manual review ({{ xss_verification.review|length }})</h2><span class="chevron">▶</span></summary>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>URL</th><th>Param</th><th>Context</th></tr></thead>
+            <tbody>
+            {% for r in xss_verification.review %}
+            <tr><td><code>{{ r.url }}</code></td><td>{{ r.param }}</td><td>{{ r.context }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <div class="scope-note">Context the automated probe can't safely characterise (unquoted attribute, JS body, or an HTML comment) — worth a manual look, not confirmed either way.</div>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+
+      {% if sqli_verification.status == 'not_run' %}
+      <div class="empty">verify/sqli.py was not run against this engagement.</div>
+      {% else %}
+      <h3>SQLi — {{ sqli_verification.confirmed|length }} confirmed of {{ sqli_verification.tested }} candidate(s) tested</h3>
+
+      {% if sqli_verification.confirmed %}
+        {% for f in sqli_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique|capitalize }}-based</td></tr>
+              {% if f.db_engine_guess %}<tr><th>DB engine guess</th><td>{{ f.db_engine_guess }}</td></tr>{% endif %}
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+              {% if f.boolean_true_payload %}<tr><th>True-condition payload</th><td><code>{{ f.boolean_true_payload }}</code></td></tr>{% endif %}
+              {% if f.timing_delta_s %}<tr><th>Timing delta</th><td>{{ f.timing_delta_s }}s over the zero-delay control</td></tr>{% endif %}
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <h4>Payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+
+            {% if f.technique == 'error' %}
+            <div class="scope-note">The breakout probe's DB error signature reproduced on an identical second request, and a non-quote control input stayed clean — the error is quote-caused SQL breakage, not a generic app crash.</div>
+            {% elif f.technique == 'boolean' %}
+            <div class="scope-note">True/false/baseline three-way signal: the true condition matched the baseline response, the false condition diverged, and the divergence reproduced on a resend. The PoC uses the FALSE payload — run it next to the plain URL and watch the page flip to the empty/no-rows variant.</div>
+            {% else %}
+            <div class="scope-note">The sleep payload delayed every repeat sample by ≥ 2x the zero-delay control's response time — running the PoC visibly takes ~{{ f.timing_delta_s|round(0, 'common') }}s against this endpoint while the plain URL answers immediately.</div>
+            {% endif %}
+
+            {% if f.screenshot_data_uri %}
+            <h4>Screenshot</h4>
+            <img class="verify-shot" src="{{ f.screenshot_data_uri }}" alt="SQLi PoC screenshot for {{ f.url }}">
+            {% elif f.method == 'POST' %}
+            <div class="scope-note">POST-delivered finding — no screenshot in this version beyond the curl PoC above.</div>
+            {% endif %}
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/sqli.py ran — {{ sqli_verification.tested }} candidate(s) tested, no confirmed SQLi this engagement.</div>
+      {% endif %}
+
+      {% if sqli_verification.review %}
+      <details class="panel">
+        <summary><h2>SQLi — needs manual review ({{ sqli_verification.review|length }})</h2><span class="chevron">▶</span></summary>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>URL</th><th>Param</th><th>Verdict</th><th>Reason</th></tr></thead>
+            <tbody>
+            {% for r in sqli_verification.review %}
+            <tr><td><code>{{ r.url }}</code></td><td>{{ r.param }}</td><td>{{ r.verdict }}</td><td class="rationale">{{ r.review_reason }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <div class="scope-note">Real-looking signals that did not meet the confirmation discipline (OR-shape-only boolean, one-off DB errors, response jitter, 5xx without a recognizable DB signature) — worth a manual look, not confirmed either way.</div>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+    </div>
+  </section>
+
+  <section id="page-surface" class="page">
+    <div class="panel-body" style="padding: 0 0 2rem 0;">
+
+      <h2>Authentication</h2>
+      {% if attack_surface.auth_rows %}
+      <table>
+        <thead><tr><th>Host</th><th>OAuth / SSO provider(s)</th><th>Session management</th><th>CSP</th></tr></thead>
+        <tbody>
+        {% for a in attack_surface.auth_rows %}
+        <tr>
+          <td><code>{{ a.host }}</code></td>
+          <td>{{ a.oauth_providers|join(', ') if a.oauth_providers else 'none detected' }}</td>
+          <td>
+            {{ a.session_kind }}
+            {% if a.cookies %}
+            <br><span class="scope-note">{% for c in a.cookies %}<code>{{ c.name }}</code>{% if not c.secure %} (no Secure){% endif %}{% if not c.httponly %} (no HttpOnly){% endif %}{% if not c.samesite %} (no SameSite){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if a.csp_present %}present{% else %}<strong>absent</strong>{% endif %}
+            {% if a.csp_policy %}<br><span class="scope-note">{{ a.csp_policy[:140] }}{% if a.csp_policy|length > 140 %}…{% endif %}</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <div class="empty">No homepage response data captured (Stage 2 didn't reach any alive host).</div>
+      {% endif %}
+      <div class="scope-note">MFA presence isn't detectable from passive recon alone — confirm manually during any authenticated-area testing.</div>
+
+      <h2 style="margin-top: 2rem;">API Endpoints</h2>
+      {% if attack_surface.status == 'not_run' %}
+      <div class="empty">Stage 6c (attack surface mapping) was not run against this engagement.</div>
+      {% elif attack_surface.endpoints %}
+      <table>
+        <thead><tr><th>Endpoint</th><th>Method</th><th>Auth Required</th><th>Notes</th></tr></thead>
+        <tbody>
+        {% for e in attack_surface.endpoints %}
+        <tr>
+          <td><code>{{ e.url }}</code></td>
+          <td>{{ e.method }}</td>
+          <td>
+            {% if e.auth_required == 'no' %}<span class="status-badge medium">No</span>
+            {% elif e.auth_required == 'yes' %}<span class="status-badge low">Yes</span>
+            {% elif e.auth_required == 'not_tested' %}<span class="status-badge info">Not tested</span>
+            {% else %}<span class="status-badge info">Unclear</span>{% endif %}
+          </td>
+          <td class="rationale">{{ e.note }}{% if e.params %} &middot; params: {{ e.params|join(', ') }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% if attack_surface.endpoints_no_auth %}
+      <div class="scope-note">{{ attack_surface.endpoints_no_auth }} endpoint(s) returned data with no auth signal at all — sensitive-looking paths among these are also escalated to the Attack Vectors tab (access control category).</div>
+      {% endif %}
+      {% else %}
+      <div class="empty">Stage 6c ran — no endpoints found in Loot/arjun.txt or Loot/params.txt.</div>
+      {% endif %}
+
+      <h2 style="margin-top: 2rem;">Client-Side</h2>
+      <table>
+        <thead><tr><th>Signal</th><th>Detail</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>CSP</td>
+            <td>
+              {% set csp_hosts = attack_surface.auth_rows|selectattr('csp_present')|list %}
+              {{ csp_hosts|length }} of {{ attack_surface.auth_rows|length }} host(s) send a CSP header
+            </td>
+          </tr>
+          <tr>
+            <td>JS frameworks</td>
+            <td>
+              {% if attack_surface.frameworks %}
+              {% for host, fp in attack_surface.frameworks.items() %}<code>{{ host }}</code>: {{ fp }}<br>{% endfor %}
+              {% else %}none fingerprinted{% endif %}
+            </td>
+          </tr>
+          <tr>
+            <td>postMessage handlers</td>
+            <td>
+              {% if attack_surface.postmessage_handlers %}
+              {{ attack_surface.postmessage_handlers|length }} live script(s): {% for u in attack_surface.postmessage_handlers[:10] %}<code>{{ u }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+              <br><span class="scope-note">{{ attack_surface.postmessage_origin_checks|length }} of these also contain an <code>event.origin</code> check nearby — presence only, a regex can't confirm the check actually gates the handler's action. Manual review recommended.</span>
+              {% else %}none detected{% endif %}
+            </td>
+          </tr>
+          <tr>
+            <td>localStorage / sessionStorage tokens</td>
+            <td>
+              {% if attack_surface.localstorage_tokens or attack_surface.sessionstorage_tokens %}
+              {{ (attack_surface.localstorage_tokens + attack_surface.sessionstorage_tokens)|unique|list|length }} live script(s) store a token-like value in Web Storage (readable by any same-origin XSS — raises the stakes of any confirmed XSS finding).
+              {% else %}none detected{% endif %}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
     </div>
   </section>
 

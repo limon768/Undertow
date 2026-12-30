@@ -14,7 +14,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from modules import cloud_assets, config, grading, http_probe, js_analysis, parameters, ports, scope, screenshots, scope_gate, service_checks, setup, subdomains, toolcheck, web_discovery
+from modules import attack_surface, cloud_assets, config, grading, http_probe, js_analysis, parameters, ports, scope, screenshots, scope_gate, service_checks, setup, subdomains, toolcheck, web_discovery
 from report.generator_v2 import render_report_v2
 from modules.runner import StageResult, ToolResult, read_lines, write_lines
 from modules.progress import PipelineProgress
@@ -165,7 +165,7 @@ def _print_stage(stage: StageResult, root: Path) -> None:
 
 
 def run_pipeline(target: str, root: Path, args) -> None:
-    progress = PipelineProgress(total_stages=11 if args.recon_only else 12)
+    progress = PipelineProgress(total_stages=12 if args.recon_only else 13)
     progress.instrument_subprocess()
 
     with progress.stage("Stage 1 — subdomain enumeration"):
@@ -179,7 +179,10 @@ def run_pipeline(target: str, root: Path, args) -> None:
     _print_stage(stage1, root)
 
     with progress.stage("Stage 2 — alive-host probe (httpx)"):
-        stage2 = http_probe.run_stage2(stage1.outputs["all_domain"], root, timeout=args.timeout)
+        stage2 = http_probe.run_stage2(
+            stage1.outputs["all_domain"], root, timeout=args.timeout,
+            extra_ports=args.extra_ports or "",
+        )
     _print_stage(stage2, root)
 
     if "alive_domain" not in stage2.outputs:
@@ -203,9 +206,10 @@ def run_pipeline(target: str, root: Path, args) -> None:
     print(f"    {progress.summary()}")
 
     with progress.stage("Stage 4 — port+service scanning"):
+        stage4_ports = ports.DEFAULT_PORTS + (f",{args.extra_ports}" if args.extra_ports else "")
         stage4 = ports.run_stage4(
             stage3.outputs["inscope_subdomain_ip"], root,
-            timeout=args.timeout, shodan_use_cli=args.shodan_use_cli,
+            timeout=args.timeout, shodan_use_cli=args.shodan_use_cli, ports=stage4_ports,
         )
     _print_stage(stage4, root)
 
@@ -213,6 +217,7 @@ def run_pipeline(target: str, root: Path, args) -> None:
         stage5 = web_discovery.run_stage5(
             stage3.outputs["inscope_domain"], root,
             timeout=args.timeout, ffuf_wordlist=Path(args.ffuf_wordlist) if args.ffuf_wordlist else None,
+            extra_ports=args.extra_ports or "",
         )
     _print_stage(stage5, root)
 
@@ -220,12 +225,20 @@ def run_pipeline(target: str, root: Path, args) -> None:
         stage6 = js_analysis.run_stage6(
             stage3.outputs["inscope_domain"], root,
             timeout=args.timeout, vuln_scan=args.vuln_scan, js_semgrep=args.js_semgrep,
+            extra_ports=args.extra_ports or "",
         )
     _print_stage(stage6, root)
 
     with progress.stage("Stage 6b — parameter discovery"):
         stage6b = parameters.run_stage6b(stage3.outputs["inscope_domain"], root, timeout=args.timeout)
     _print_stage(stage6b, root)
+
+    with progress.stage("Stage 6c — attack surface mapping"):
+        # attack_surface's timeout is a single request's own timeout, not a
+        # subprocess budget like the other stages' args.timeout — capped
+        # low on purpose (one anonymous GET per endpoint, up to 75 of them).
+        stage6c = attack_surface.run_stage6c(root, timeout=min(args.timeout, 15))
+    _print_stage(stage6c, root)
 
     with progress.stage("Stage 7 — screenshots (EyeWitness)"):
         stage7 = screenshots.run_stage7(stage3.outputs["inscope_domain"], root, timeout=args.timeout)
@@ -407,6 +420,14 @@ def main():
         "flag is visible in shell history and `ps`",
     )
     stage1_group.add_argument("--wordlist", metavar="PATH", help="opt-in puredns+dnsgen permutation bruteforce with this wordlist")
+
+    stage2_group = parser.add_argument_group("stage 2 — alive-host probe")
+    stage2_group.add_argument(
+        "--extra-ports", metavar="PORTS",
+        help="comma-separated extra port(s) to add to Stage 2's httpx web-port list and Stage "
+        "4's nmap -p list — e.g. a non-standard app port like a local test target on :40000 "
+        "that isn't in EXPANDED_WEB_PORTS/DEFAULT_PORTS",
+    )
 
     stage4_group = parser.add_argument_group("stage 4 — port scan")
     stage4_group.add_argument(
