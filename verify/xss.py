@@ -336,7 +336,10 @@ def probe_candidate(session, cand: "common.Candidate", hosts: set[str], timeout:
             if not common.is_inscope_url(test_url, hosts):
                 return None
             resp = common.get_inscope(session, test_url, hosts, timeout=timeout)
-    except requests.exceptions.RequestException as exc:
+    # ValueError: requests parses a redirect Location header even when not
+    # following it, and a payload-mangled Location raises ValueError (not a
+    # RequestException) -- see common.get_inscope's docstring.
+    except (requests.exceptions.RequestException, ValueError) as exc:
         return {"error": str(exc)}
 
     text = resp.text
@@ -385,7 +388,9 @@ def run_mutations(session, cand: "common.Candidate", hosts: set[str], context: s
                     continue
                 resp = common.get_inscope(session, test_url, hosts, timeout=timeout)
             intact = f"{lmark}{payload}{rmark}" in resp.text
-        except requests.exceptions.RequestException as exc:
+        # ValueError alongside RequestException: a payload-mangled redirect
+        # Location raises ValueError out of requests (see common.get_inscope).
+        except (requests.exceptions.RequestException, ValueError) as exc:
             results.append({"name": name, "payload": payload, "error": str(exc)})
             continue
         results.append({"name": name, "payload": payload, "reflected_intact": intact})
@@ -727,7 +732,15 @@ def main() -> int:
         time.sleep(args.delay)
         print(f"[{i}/{len(candidates)}] {cand.method} {cand.url} param={cand.param} "
               f"(source: {cand.source})")
-        probe = probe_candidate(session, cand, hosts, args.timeout)
+        # Belt-and-braces: probe_candidate and run_mutations catch their own
+        # request errors, but an unforeseen exception in either must cost one
+        # candidate row -- not the whole run (a crash before the output files
+        # are written loses every finding; that exact failure happened against
+        # the Northstar testbed). Anything unexpected becomes an error row.
+        try:
+            probe = probe_candidate(session, cand, hosts, args.timeout)
+        except Exception as exc:  # noqa: BLE001
+            probe = {"error": f"{type(exc).__name__}: {exc}"}
         if probe is None:
             continue
         if "error" in probe:
@@ -740,9 +753,16 @@ def main() -> int:
 
         print(f"    -> context={probe['context']}  verdict={probe['verdict']}")
         if not args.no_mutations and probe["verdict"] in ESCALATE_VERDICTS:
-            probe["mutations"] = run_mutations(
-                session, cand, hosts, probe["context"], args.timeout, args.delay,
-            )
+            try:
+                probe["mutations"] = run_mutations(
+                    session, cand, hosts, probe["context"], args.timeout, args.delay,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # keep the char-probe evidence; nothing confirms without
+                # mutation hits, so this stays honest
+                probe["mutations"] = []
+                print(f"    -> mutation stage aborted ({type(exc).__name__}: {exc}) "
+                      "-- keeping char-probe evidence, no confirmed status")
             hits = [m for m in probe["mutations"] if m.get("reflected_intact")]
             if hits:
                 print(f"    -> {len(hits)}/{len(probe['mutations'])} mutation payload(s) "

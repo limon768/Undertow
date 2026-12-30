@@ -4,20 +4,38 @@ Reads only INSCOPE_domain.txt (Stage 3's locked scope gate output).
 
   katana (active crawl, sole default)        -> Loot/katana.txt
   gau (archive/passive, sole default)        -> Loot/gau.txt
-  merge + dedupe                             -> Loot/urls.txt
-  ffuf (content discovery, sole default)     -> dirbrute/ffuf_<host>.txt (one per host)
+  robots.txt + sitemap.xml harvest (native)  -> Loot/robots_sitemap.txt
+  ffuf (content discovery, sole default)      -> dirbrute/ffuf_<host>.txt (one per host)
   cariddi                                    -> Loot/cariddi.txt
+  merge + dedupe (katana, gau, robots/sitemap,
+  cariddi, ffuf 2xx/3xx hits)                -> Loot/urls.txt
   WAF + 403 detection on in-scope hosts      -> subdomain/nowaf_subs.txt, subdomain/403_subs.txt
 
 Parameter discovery and gf triage live in parameters.py (Stage 6b).
+
+The merge is the load-bearing part for downstream stages: Stage 6b parses
+forms/params out of exactly what lands in urls.txt, so every discovery
+source above must feed it, not just the crawlers. Before the 2026-12-30 fix,
+ffuf could find a live page (carrying a login form or a search box) and
+nothing would ever look at it, and cariddi's robots/sitemap crawl ran AFTER
+the merge so its often param-bearing URLs (/search?q=...,
+/marketing/preview?template=...) never reached parameter discovery. Both
+were real coverage holes found against the Northstar testbed: /search and
+/admin (whose page carries the staff login form posting to
+/admin/login.php) sat in dirbrute output while Stage 6b saw neither.
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
 
 from . import runner
+from .scope import filter_inscope_urls
 from .runner import StageResult, ToolResult
 
 # Bundled Stage 5 wordlist: common web-path baseline merged with a curated
@@ -194,6 +212,109 @@ def _run_waf_403_split(targets: list[str], outdir: Path, timeout: int, engagemen
     ]
 
 
+# ------------------------------------- robots.txt + sitemap.xml (native pass)
+
+# Per-host cap on harvested robots/sitemap URLs so a pathological sitemap
+# can't flood the pool (urls.txt is a pool, not a request list — the
+# per-host fetch budget lives in parameters.select_urls' own cap).
+ROBOTS_SITEMAP_CAP = 200
+_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)")
+
+
+def _harvest_robots_sitemap(base_urls: dict[str, str], hosts: list[str],
+                            outfile: Path, timeout: int) -> ToolResult:
+    """robots.txt + sitemap.xml — the first thing a human recon does on
+    every host, kept as a native zero-dependency pass (a couple of GETs per
+    host) so it runs even when every crawl tool is missing. Disallow/Allow
+    lines and sitemap <loc> entries are exactly the 'hidden but advertised'
+    surfaces (admin panels, internal APIs, preview pages) that no page
+    links to — robots.txt hands over paths the app would rather search
+    engines not see. Every harvested URL is scope-checked before it can
+    enter the pool: robots/sitemap content is attacker-influenceable in
+    principle and must never widen scope."""
+    if not base_urls:
+        return ToolResult(tool="robots-sitemap", ran=False, error="no reachable base URL")
+    session = runner.http_session()
+    harvested: list[str] = []
+
+    def fetch_text(url: str) -> str | None:
+        try:
+            resp = session.get(url, timeout=min(timeout, 30), verify=False)
+        except requests.RequestException:
+            return None
+        if resp.status_code == 200 and len(resp.text) < 2_000_000:
+            return resp.text
+        return None
+
+    for base in base_urls.values():
+        base = base.rstrip("/")
+        found: set[str] = set()
+        sitemaps: list[str] = []
+        text = fetch_text(base + "/robots.txt")
+        if text:
+            for line in text.splitlines():
+                line = line.strip()
+                low = line.lower()
+                if low.startswith(("disallow:", "allow:")):
+                    path = line.partition(":")[2].strip()
+                    # wildcards are robots.txt match syntax, not a literal path
+                    if path and "*" not in path:
+                        found.add(urljoin(base, path))
+                elif low.startswith("sitemap:"):
+                    sm = line.partition(":")[2].strip()
+                    if sm:
+                        sitemaps.append(sm)
+        sitemaps.append(base + "/sitemap.xml")
+
+        seen: set[str] = set()
+        while sitemaps and len(found) < ROBOTS_SITEMAP_CAP:
+            sm = sitemaps.pop(0)
+            if sm in seen:
+                continue
+            seen.add(sm)
+            body = fetch_text(sm)
+            if not body:
+                continue
+            locs = _LOC_RE.findall(body)
+            if "<sitemapindex" in body.lower() or "<sitemap>" in body.lower():
+                sitemaps.extend(locs)  # sitemap index: fetch the child maps too
+            else:
+                found.update(locs)
+        harvested.extend(found)
+
+    urls = sorted(set(harvested))
+    urls = filter_inscope_urls(urls, hosts)
+    runner.write_lines(outfile, urls)
+    return ToolResult(tool="robots-sitemap", ran=True, outfile=outfile, lines=len(urls))
+
+
+# ------------------------------------------------------- ffuf hits -> URL pool
+
+# ffuf report line: "/path [status] [size N]"
+_FFUF_LINE_RE = re.compile(r"^(/\S*) \[(\d{3})\]")
+
+
+def _ffuf_live_urls(dirbrute_dir: Path, base_urls: dict[str, str]) -> list[str]:
+    """Absolute URLs for ffuf's 2xx/3xx hits, so content-discovery findings
+    — often the ONLY source for unlinked pages — enter the merged URL pool
+    Stage 6b parses for forms/params. 401/403 hits stay out (auth-gated
+    content; the WAF/403 split owns those), and the per-tool
+    dirbrute/ffuf_<host>.txt files stay the canonical Rule-1 home of the
+    full result set; this is a read-back, not a second file."""
+    out: list[str] = []
+    if not dirbrute_dir.is_dir():
+        return out
+    for f in sorted(dirbrute_dir.glob("ffuf_*.txt")):
+        base = base_urls.get(f.stem.removeprefix("ffuf_"))
+        if not base:
+            continue
+        for line in runner.read_lines(f):
+            m = _FFUF_LINE_RE.match(line)
+            if m and m.group(2)[0] in ("2", "3"):
+                out.append(base.rstrip("/") + m.group(1))
+    return out
+
+
 # --------------------------------------------------------------- orchestrate
 
 def run_stage5(
@@ -234,14 +355,21 @@ def run_stage5(
     katana_r = stage.add(_run_katana(targets_file, loot_dir / "katana.txt", timeout, engagement_root))
     gau_r = stage.add(_run_gau(inscope_domain_file, loot_dir / "gau.txt", timeout, engagement_root))
 
-    url_sources = [r.outfile for r in (katana_r, gau_r) if r.outfile]
-    urls_file = runner.merge_dedupe(url_sources, loot_dir / "urls.txt")
-    stage.outputs["urls"] = urls_file
-
+    # robots/sitemap, cariddi and ffuf all run BEFORE the merge — their hits
+    # are discovery sources like the crawlers' are, and Stage 6b only ever
+    # parses what urls.txt holds. (Cariddi used to run after the merge,
+    # which silently threw away its robots/sitemap-harvested, often
+    # param-bearing URLs; ffuf hits never reached the pool at all.)
+    robots_r = stage.add(
+        _harvest_robots_sitemap(base_urls, hosts, loot_dir / "robots_sitemap.txt", timeout))
+    cariddi_r = stage.add(_run_cariddi(targets, loot_dir / "cariddi.txt", timeout, engagement_root))
     for r in _run_ffuf(base_urls, dirbrute_dir, ffuf_wordlist, timeout, engagement_root):
         stage.add(r)
 
-    stage.add(_run_cariddi(targets, loot_dir / "cariddi.txt", timeout, engagement_root))
+    url_sources = [r.outfile for r in (katana_r, gau_r, cariddi_r, robots_r) if r.outfile]
+    ffuf_extra = _ffuf_live_urls(dirbrute_dir, base_urls)
+    urls_file = runner.merge_dedupe(url_sources, loot_dir / "urls.txt", extra_lines=ffuf_extra)
+    stage.outputs["urls"] = urls_file
 
     for r in _run_waf_403_split(targets, subdomain_dir, timeout, engagement_root):
         stage.add(r)

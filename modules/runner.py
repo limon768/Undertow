@@ -236,10 +236,17 @@ def save_raw(engagement_root: Path, name: str, stdout: str | bytes = "", stderr:
     return dest
 
 
-def merge_dedupe(sources: list[Path], out: Path) -> Path:
-    """Union non-empty, non-comment lines from sources, sorted, into `out`."""
+def merge_dedupe(sources: list[Path], out: Path, *, extra_lines: list[str] | None = None) -> Path:
+    """Union non-empty, non-comment lines from sources, sorted, into `out`.
+    extra_lines adds bare strings to the union (used where a source lives in
+    memory rather than in its own file — e.g. ffuf hits read back out of the
+    per-tool dirbrute files, whose canonical Rule-1 home they already have)."""
     seen: set[str] = set()
     for src in sources:
         for line in read_lines(src):
             seen.add(line)
+    for line in extra_lines or []:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            seen.add(s)
     return write_lines(out, sorted(seen))

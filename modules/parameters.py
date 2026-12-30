@@ -3,7 +3,8 @@
 Runs after JS analysis so it can use what the JavaScript gives away. Reads only
 INSCOPE_domain.txt and files earlier stages produced from it.
 
-  collect  URL query strings, HTML forms, JavaScript -> Loot/params.txt
+  collect  URL query strings, HTML forms, JavaScript,
+           OpenAPI/Swagger schemas                  -> Loot/params.txt
   trim     static files / duplicates / logout-style URLs out, capped per host
   brute    arjun, in small batches                   -> Loot/arjun.txt
   triage   gf over URLs + discovered parameters      -> Loot/vuln_candidates/
@@ -27,7 +28,13 @@ from .scope import filter_inscope_urls
 GF_CATEGORIES = ("sqli", "xss", "lfi", "ssrf", "redirect", "idor", "rce", "ssti", "debug_logic")
 COMMON_PARAMS = Path(__file__).parent.parent / "wordlists" / "params.txt"
 
-URL_CAP_PER_HOST = 50
+# Bounded per-host request budget for collect()'s form-parse GETs and
+# arjun's brute force together. Raised 50 -> 100 on 2026-12-30: with
+# ffuf/robots/sitemap/cariddi all feeding the merged URL pool now, a
+# 50-per-host cap ranked alphabetically started cutting exactly the
+# discovered-but-unlinked pages the wider pool exists to surface
+# (Northstar testbed: /search and /track landed right on the cap boundary).
+URL_CAP_PER_HOST = 100
 BATCH_SIZE = 10
 
 STATIC_RE = re.compile(
@@ -46,6 +53,22 @@ JS_PATTERNS = (
 )
 JS_OBJECT_RE = re.compile(r"""\b(?:params|data|query)\s*:\s*\{([^{}]{1,400})\}""")
 JS_KEY_RE = re.compile(r"""(?:^|,)\s*["']?([A-Za-z_]\w{0,39})["']?\s*(?=[:,]|$)""")
+
+# The app's own OpenAPI/Swagger schema, already crawled as a plain URL by
+# Stage 5, is a first-class parameter source: real API recon always reads
+# it, and on real engagements it routinely lists endpoints nothing else
+# links to (Northstar testbed: /api/v1/search?q= exists ONLY here — not in
+# any crawl, wordlist, sitemap or robots.txt).
+OPENAPI_NAME_RE = re.compile(r"(openapi|swagger)\.json?$", re.IGNORECASE)
+OPENAPI_PATH_CAP = 150  # bound pathological specs
+
+
+def _openapi_query_names(op: dict) -> list[str]:
+    names = []
+    for p in op.get("parameters") or []:
+        if isinstance(p, dict) and p.get("in") == "query" and p.get("name"):
+            names.append(str(p["name"]))
+    return names
 
 
 class _Page(HTMLParser):
@@ -152,6 +175,35 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
 
     gets = list(urls) + [f"https://{h}/" for h in hosts]
     posts: list[str] = []
+
+    # OpenAPI/Swagger schemas from the merged URL pool: every declared GET
+    # endpoint joins the arjun candidate pool, and every declared query
+    # parameter is recorded like a form field (the app itself declared it)
+    # so gf triage sees it even if arjun hasn't run yet.
+    for spec_url in [u for u in urls if OPENAPI_NAME_RE.search((_split(u).path or ""))]:
+        resp = _get(spec_url, timeout)
+        if resp is None or resp.status_code != 200:
+            continue
+        try:
+            spec = json.loads(resp.text)
+        except ValueError:
+            continue
+        paths = spec.get("paths") if isinstance(spec, dict) else None
+        if not isinstance(paths, dict):
+            continue
+        for i, (path, ops) in enumerate(sorted(paths.items())):
+            if i >= OPENAPI_PATH_CAP:
+                break
+            endpoint = urljoin(spec_url, path)
+            if not filter_inscope_urls([endpoint], hosts):
+                continue
+            gets.append(endpoint)
+            names: list[str] = []
+            for op in (ops or {}).values():
+                if isinstance(op, dict):
+                    names += [n for n in _openapi_query_names(op) if n not in names]
+            for name in names:
+                add(name, "openapi", endpoint)
     for page_url in select_urls(gets):
         resp = _get(page_url, timeout)
         if resp is None or "html" not in resp.headers.get("content-type", "").lower():
@@ -201,6 +253,19 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
 
 # --------------------------------------------------------------------- brute
 
+# arjun 2.2.7 (current upstream) has an uncaught bug: initialize()'s
+# "target returned HTTP %i" warning references the request CONFIG dict
+# instead of the response (`request.status_code` where `request` is the
+# parsed-URL dict), so any URL whose stability probe — which strips the
+# original query, re-requests the bare path, then adds a random parameter
+# without following redirects — comes back 400/413/418/429/503 kills the
+# whole arjun process with AttributeError: 'dict' object has no attribute
+# 'status_code'. The batch retry below already isolates such a URL (the
+# rest of its batch still gets scanned); this signature records the KNOWN
+# cause instead of a bare traceback tail that reads like an UNDERTOW crash.
+ARJUN_UNHEALTHY_CRASH = "AttributeError: 'dict' object has no attribute 'status_code'"
+
+
 def _run_arjun(get_urls: list[str], post_urls: list[str], names: list[str], outfile: Path,
                timeout: int, engagement_root: Path, hosts: list[str]) -> ToolResult:
     if not runner.have("arjun"):
@@ -243,6 +308,11 @@ def _run_arjun(get_urls: list[str], post_urls: list[str], names: list[str], outf
                 if len(batch) > 1:
                     # arjun dies on one bad URL and takes the batch with it
                     batches.extend((method, [url]) for url in batch)
+                elif ARJUN_UNHEALTHY_CRASH in (proc.stderr or "") + (proc.stdout or ""):
+                    errors.append(f"{batch[0]}: not scannable by arjun — known arjun 2.2.7 "
+                                  "upstream bug (it crashes on any target whose stability "
+                                  "probe returns 400/413/418/429/503; the URL is fine, "
+                                  "arjun isn't)")
                 else:
                     errors.append(f"{batch[0]}: {last[-1][:120] if last else f'exit {proc.returncode}'}")
         except subprocess.TimeoutExpired as exc:
@@ -340,7 +410,10 @@ def run_stage6b(inscope_domain_file: Path, engagement_root: Path, *, timeout: in
         url, _, params = line.partition(" -> params: ")
         triage.add(_with_params(url.removesuffix(" [POST]"), params.split(", ")))
     for (name, source), where in found.items():
-        if source == "form" and filter_inscope_urls([where], hosts):
+        # openapi-declared params are app-declared exactly like form fields
+        # are, so they earn the same direct gf triage rather than waiting on
+        # an arjun hit to surface them.
+        if source in ("form", "openapi") and filter_inscope_urls([where], hosts):
             triage.add(_with_params(where, [name]))
 
     vuln_dir = loot / "vuln_candidates"

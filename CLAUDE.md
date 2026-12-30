@@ -39,6 +39,9 @@ below are still the authoritative spec the code was built to match:
   auto-creates the engagement folder (named `{client_name}_{YYYYMMDD}` when
   `-C/--client-name` is given, else the bare target) and populates it in the same
   command — no separate `-D` pre-step.
+- `dashboard.py` — local web control surface for the same CLI (`python3
+  dashboard.py [target] [-C name] [--port 8000] [--bind ADDR]`). See its own
+  section below.
 - `modules/` — one module per pipeline stage, all real code:
   - `setup.py` — engagement directory scaffold (`create_engagement()`, called inline
     at the start of a run)
@@ -332,11 +335,46 @@ nothing sensitive is left behind when done.
 ## Stage 6b — Parameter Discovery
 
 `modules/parameters.py`, after JS analysis. Names are collected from URL query
-strings, HTML forms and JavaScript into `Loot/params.txt`; arjun then
-brute-forces at most 50 URLs per host in batches of 10 (GET, plus POST only for
-POST-form actions), with `--disable-redirects`. Static files and
-logout/delete-style paths are never brute-forced. Wordlist: collected names +
-`wordlists/params.txt`. gf triage moved here from Stage 5.
+strings, HTML forms, JavaScript and OpenAPI/Swagger schemas into
+`Loot/params.txt`; arjun then brute-forces at most 100 URLs per host in
+batches of 10 (GET, plus POST only for POST-form actions), with
+`--disable-redirects`. Static files and logout/delete-style paths are never
+brute-forced. Wordlist: collected names + `wordlists/params.txt`. gf triage
+moved here from Stage 5.
+
+**2026-12-30 discovery-coverage fixes (Northstar testbed validation)**:
+- Stage 5's `Loot/urls.txt` merge is the load-bearing URL pool for this stage —
+  it now includes cariddi (which previously ran *after* the merge, silently
+  throwing away its robots/sitemap-harvested, often param-bearing URLs), a new
+  native robots.txt+sitemap.xml harvest (`Loot/robots_sitemap.txt`, 2 GETs per
+  host — the first thing manual recon always does; every URL scope-gated), and
+  ffuf's 2xx/3xx hits read back out of the per-tool `dirbrute/ffuf_<host>.txt`
+  files (401/403 stay out — the WAF/403 split owns those). Before this,
+  `/search` and `/admin` were *found by ffuf* and never looked at again, so
+  V-005 (`/search?q=`) and V-008 (`/admin` → POST `/admin/login.php` form)
+  were invisible to parameter discovery.
+- OpenAPI/Swagger harvest: every `openapi.json`/`swagger.json` already in the
+  URL pool is parsed; declared GET endpoints join the arjun candidate list and
+  declared query params are recorded like form fields (source `[openapi]`,
+  included in gf triage). This is the only discovery route for
+  `/api/v1/search?q=` (V-015), which exists in no crawl, wordlist, sitemap or
+  robots.txt.
+- `URL_CAP_PER_HOST` raised 50 → 100: with the pool widened, the old cap's
+  alphabetical cut started dropping exactly the unlinked-but-discovered pages
+  the merge exists to surface (`/search`, `/track` sat on the boundary).
+- **arjun 2.2.7 known upstream bug, now classified instead of alarming**:
+  arjun's `initialize()` references the request *config dict* where it means
+  the response (`request.status_code`) in its "target returned HTTP %i"
+  warning, so any URL whose stability probe (which strips the original query
+  and re-requests the bare path, then adds a random param without following
+  redirects) comes back 400/413/418/429/503 crashes the whole arjun process
+  with `AttributeError: 'dict' object has no attribute 'status_code'`. The
+  batch-retry loop already isolates the poisoned URL; the single-URL retry's
+  output is now signature-matched and recorded as "not scannable by arjun —
+  known arjun 2.2.7 upstream bug" instead of a bare traceback tail that read
+  like an UNDERTOW crash (which is exactly how it was first misread). Live
+  triggers on the testbed: `/oauth/authorize` (bare path is a 400) and the
+  POST `/contact` form (400-class answer to a body of random params).
 
 ## Stage 6c — Attack Surface Mapping (added 2026-12-30)
 
@@ -863,6 +901,42 @@ client target.
   giving the `else` branch its own `severity = "High"` assignment. Caught
   immediately because the unit test exercised both the GET and POST paths
   before any real engagement run could have hit it.
+- **Real bug found and fixed during the full 104-candidate Northstar
+  verification run (2026-12-30)**: at candidate 56 (`/redirect?url=`) the
+  whole run died with `ValueError: Invalid IPv6 URL` — requests parses a
+  redirect's `Location` header with `urlsplit` even when
+  `allow_redirects=False` (it eagerly attaches `r._next`), and the testbed's
+  open-redirect endpoint builds its `Location` *out of the mutated payload*,
+  so a bracket-netloc Location raises a ValueError that is NOT a
+  `requests.RequestException` and sailed past every except clause — killing
+  the run before `xss_verification.json/.txt` were written (only the
+  incrementally-written per-finding PoC folders survived). Two fixes: (1)
+  every `session.get/post` call site in `verify/common.py` (`get_inscope`
+  also treats an unparseable Location as a terminal response), `verify/xss.py`
+  and `verify/sqli.py` now catches `(RequestException, ValueError)`; (2)
+  belt-and-braces guards in `xss.py`'s main loop around `probe_candidate()`
+  and `run_mutations()` convert any unforeseen per-candidate exception into
+  an error row / a no-confirmation row instead of a total loss — the lesson
+  being the same one arjun's batch retry already encoded: one bad target
+  must cost one row, never the whole run. The re-run then completed all
+  104 candidates cleanly.
+- **Northstar XSS verification results against VULN_INDEX's expected-confirmation
+  notes (2026-12-30, post-discovery-tuning)**: 15 confirmed of 104 tested —
+  V-005 `/search?q=` 30/30 + browser-fired, V-006 `/track?tracking=` 30/30 +
+  browser-fired, V-007 POST `/portal/login.php` 27/30, V-008 POST
+  `/admin/login.php` 30/30 (both POST reflects, matching the testbed's
+  notes), V-013 `/oauth/callback` 3 params all browser-fired, V-014
+  `/marketing/preview` both params browser-fired, V-015
+  `/api/v1/search?q=` 29/30 with no browser fire (correct — a script tag in
+  an application/json body doesn't execute on navigation), plus same-class
+  bonus JSON-reflection confirmations on `/api/v1/{articles,users,email/preview,
+  fetch}`. The designed negative control `POST /wp-login.php` (`log=` escaped
+  echo) was correctly NOT confirmed. XSS coverage went 3/11 seeded vulns →
+  8/11, the remaining 3 (V-009 stored, V-010–V-012 DOM) being the
+  auth-gated/DOM-sink cases that need a browser tier or credentials by
+  design. The Active Verification tab in `report.html` was then re-rendered
+  via a direct `render_report_v2()` call (not `--scan`, which would re-run
+  Stage 9's active checks).
 - Not yet built: the rest of the `vuln_candidates/`
   classes (lfi, ssrf, redirect, idor, rce, ssti, debug_logic), POST-finding
   browser confirmation (current `browser_verify()` is GET-only — a POST PoC
@@ -870,6 +944,52 @@ client target.
   integration yet (the JSON output is shaped for that, but a human still
   reviews `verify/`'s own output before anything becomes a reported
   finding).
+
+## dashboard.py — local web control surface (added 2026-12-30)
+
+`python3 dashboard.py [target] [-C "Client Name"] [--port 8000] [--bind ADDR]` —
+stdlib-only (http.server + subprocess + json, zero new deps), same design language
+as the report. It wraps the *exact same* `undertow.py` invocation the CLI would
+run (no separate code path — the form builds an argv, pasted scope boxes are
+written to `.dashboard/uploads/<runid>/` and passed as absolute `-S`/`-WS`/`-OS`
+paths, `additional_args` goes through `shlex.split` so it's argv-safe) plus the
+`verify/` scripts. Three tabs:
+
+- **Run** — target + program/client + scope boxes (paste, not upload) + notes
+  (appended to the engagement's `Note.txt` after the run) + the common option
+  flags, Start/Stop (Stop kills the whole process group — the pipeline spawns
+  many tools), and a live log pane (1s polling of `/api/log?after=N`; lines
+  colored by `[OK]`/`[SKIP]`/`[PARTIAL]`/`[FAIL]`/`[CRITICAL]`/`[CONFIRMED]`).
+  Form validation mirrors the CLI's: target + at least one scope source
+  required, or the API 400s with the reason.
+- **Findings** — every engagement folder on disk (markers: `run_status.json`,
+  `subdomain/`, `attack_vectors.json`), auto-selecting the active run: graded
+  attack-vector table with severity badges + vtype chips, XSS/SQLi verification
+  results (confirmed rows with PoC curl blocks and browser-confirmed badges)
+  when `verify/` has been run, and the recon artifacts: alive hosts,
+  fingerprints, outdated JS libraries, gf candidate-class counts, API endpoints
+  with their Stage-6c anonymous-auth verdicts, jsleak secret count, screenshots,
+  and the skipped/partial/failed tool list. One-click "Open full report"
+  (serves the self-contained `report.html`) and one-click `verify/xss.py` /
+  `verify/sqli.py` launchers (with an authorization confirm dialog — same
+  warning the CLI scripts print).
+- **Settings** — API-key manager for `.undertow.config`: shows which of
+  `KNOWN_KEYS` are configured (masked values) and writes missing ones into the
+  file so CLI runs pick them up too; plus persisted run defaults (timeout,
+  extra ports, client name) that pre-fill the Run form
+  (`.dashboard/settings.json`).
+
+One process at a time (a pipeline run or a verify run, never both) — the CLI
+moves an earlier run's results into `previous/<ts>/` on re-run, so concurrent
+runs against the same engagement would corrupt each other. **Security model: no
+authentication by design** — it launches real scans, so bind it to the
+engagement network only (`--bind 127.0.0.1` when browsing from the same box);
+default bind is 0.0.0.0 with a printed warning because the normal setup is a
+headless Kali box browsed from elsewhere. File serving
+(`/files/<engagement>/<path>`) is traversal-guarded to inside the engagement
+folder. Validated against the live Northstar engagement data on the Kali box
+(all APIs + report serving + screenshots); a dashboard-launched full pipeline
+run is the same subprocess path exercised twice this session via the CLI.
 
 ## Next session
 

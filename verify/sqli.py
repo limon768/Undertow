@@ -241,7 +241,11 @@ def send_probe(session, cand: "common.Candidate", hosts: set[str], value: str,
             if not common.is_inscope_url(test_url, hosts):
                 return None, "out-of-scope after set_param"
             resp = common.get_inscope(session, test_url, hosts, timeout=timeout)
-    except requests.exceptions.RequestException as exc:
+    # ValueError alongside RequestException: requests parses a redirect
+    # Location header even when allow_redirects=False, and a payload-mangled
+    # Location raises ValueError (not a RequestException) -- see
+    # common.get_inscope's docstring for the live case that found this.
+    except (requests.exceptions.RequestException, ValueError) as exc:
         return None, str(exc)
     return capture(resp), None
 

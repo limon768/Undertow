@@ -149,14 +149,27 @@ def is_inscope_url(url: str, hosts: set[str]) -> bool:
 def get_inscope(session: requests.Session, url: str, hosts: set[str], **kwargs):
     """GET, following redirects only while the destination stays in scope.
     Mirrors modules/scope.py's get_in_scope -- kept as its own copy since
-    verify/ is a standalone tool, not a modules/ import."""
+    verify/ is a standalone tool, not a modules/ import.
+
+    ValueError note: requests parses the redirect Location header with
+    urlsplit even when allow_redirects=False (it eagerly attaches r._next),
+    so a payload-mangled Location -- e.g. a reflected parameter that makes
+    the netloc bracketed -- raises ValueError("Invalid IPv6 URL") out of
+    session.get itself. That is NOT a requests.RequestException, so every
+    caller must catch ValueError alongside it (found live: the Northstar
+    testbed's /redirect?url= endpoint builds its Location from the param,
+    and a mutation payload there crashed the whole verify run at
+    candidate 56 with all results unwritten)."""
     resp = None
     for _ in range(5):
         resp = session.get(url, allow_redirects=False, **kwargs)
         location = resp.headers.get("Location")
         if not (300 <= resp.status_code < 400 and location):
             return resp
-        url = urllib.parse.urljoin(url, location)
+        try:
+            url = urllib.parse.urljoin(url, location)
+        except ValueError:
+            return resp  # unparseable Location: treat as a terminal response
         if not is_inscope_url(url, hosts):
             return resp
     return resp
