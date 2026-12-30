@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Northstar Freight — External Recon Report (v3 design, combined)</title>
+<style>
+  /* ============ tokens on :root (the known v2 gotcha) ============ */
+  :root {
+    color-scheme: light;
+    --surface-1:      #fcfcfb;
+    --page-plane:     #f9f9f7;
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted:     #898781;
+    --gridline:       #e1e0d9;
+    --border:         rgba(11,11,11,0.10);
+    --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a; --series-4: #eda100;
+    --series-5: #e87ba4; --series-6: #008300; --series-7: #4a3aa7; --series-8: #e34948;
+    --status-good: #0ca30c; --status-warning: #fab219; --status-serious: #ec835a;
+    --status-critical: #d03b3b; --status-warning-text: #8a5c00;
+    --verified: #1baf7a;
+    --code-bg: #f4f3ef;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) { color-scheme: dark;
+      --surface-1:      #1a1a19;
+      --page-plane:     #0d0d0d;
+      --text-primary:   #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted:     #898781;
+      --gridline:       #2c2c2a;
+      --border:         rgba(255,255,255,0.10);
+      --code-bg: #232322;
+      --status-warning-text: var(--status-warning); } }
+  * { box-sizing: border-box; } html, body { margin: 0; padding: 0; }
+  body { background: var(--page-plane); color: var(--text-primary);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; line-height: 1.55; }
+
+  /* ============ header + tabs (v2 shell) ============ */
+  header { padding: 14px 28px 0; background: var(--surface-1); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 50; }
+  .head-row { max-width: 1180px; margin: 0 auto; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .head-row .brand { font-weight: 700; letter-spacing: .05em; font-size: 14px; }
+  .head-row .who { font-size: 15px; font-weight: 650; }
+  .head-row .meta { color: var(--text-muted); font-size: 12px; }
+  .coverage-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+    border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .coverage-chip.warn { background: rgba(250,178,25,0.18); color: var(--status-warning-text); }
+  nav.tabs { max-width: 1180px; margin: 8px auto 0; display: flex; gap: 2px; flex-wrap: wrap;
+    border-bottom: 1px solid var(--gridline); }
+  nav.tabs button { background: none; border: none; padding: 9px 14px; font-size: 13px;
+    color: var(--text-secondary); cursor: pointer; border-bottom: 2px solid transparent; font-family: inherit; }
+  nav.tabs button.active { color: var(--text-primary); border-bottom-color: var(--series-1); font-weight: 600; }
+  nav.tabs button:hover { color: var(--text-primary); }
+
+  main { max-width: 1180px; margin: 0 auto; padding: 22px 28px 90px; }
+  .page { display: none; } .page.active { display: block; }
+  .panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+    padding: 18px 20px; margin-bottom: 18px; }
+  .panel h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--text-secondary); }
+  h2.section-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--text-secondary); margin: 26px 0 4px; border-bottom: 2px solid var(--gridline); padding-bottom: 8px; }
+  .section-sub { color: var(--text-muted); font-size: 12px; margin: 6px 0 14px; }
+
+  /* ============ tiles + bars (v2) ============ */
+  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .stat-tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .stat-tile .label { color: var(--text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+  .stat-tile .value { font-size: 26px; font-weight: 650; margin-top: 3px; }
+  .stat-tile .value small { font-size: 11px; color: var(--text-muted); font-weight: 400; }
+  .stat-tile.crit .value { color: var(--status-critical); }
+  .stat-tile.ver .value { color: var(--verified); }
+  .sev-bar-row, .vt-bar-row { display: grid; grid-template-columns: 170px 1fr 34px; align-items: center;
+    gap: 10px; margin-bottom: 8px; }
+  .sev-bar-label, .vt-bar-label { font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .sev-bar-track, .vt-bar-track { height: 18px; background: var(--gridline); border-radius: 4px; overflow: hidden; }
+  .sev-bar-fill, .vt-bar-fill { height: 100%; border-radius: 4px; }
+  .sev-bar-fill.critical { background: var(--status-critical); }
+  .sev-bar-fill.high { background: var(--status-serious); }
+  .sev-bar-fill.medium { background: var(--status-warning); }
+  .sev-bar-fill.low { background: var(--status-good); }
+  .sev-bar-fill.info { background: var(--text-muted); }
+  .vt-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .vt-dot.slot-1, .vt-bar-fill.slot-1 { background: var(--series-1); }
+  .vt-dot.slot-2, .vt-bar-fill.slot-2 { background: var(--series-2); }
+  .vt-dot.slot-3, .vt-bar-fill.slot-3 { background: var(--series-3); }
+  .vt-dot.slot-4, .vt-bar-fill.slot-4 { background: var(--series-4); }
+  .vt-dot.slot-5, .vt-bar-fill.slot-5 { background: var(--series-5); }
+  .vt-dot.slot-6, .vt-bar-fill.slot-6 { background: var(--series-6); }
+  .vt-dot.slot-7, .vt-bar-fill.slot-7 { background: var(--series-7); }
+  .vt-dot.slot-8, .vt-bar-fill.slot-8 { background: var(--series-8); }
+  .sev-bar-count, .vt-bar-count { font-size: 12px; color: var(--text-secondary); text-align: right;
+    font-variant-numeric: tabular-nums; }
+
+  /* ============ badges + chips (shared) ============ */
+  .status-badge { display: inline-flex; padding: 2px 8px; border-radius: 4px; font-size: 10.5px;
+    font-weight: 700; text-transform: uppercase; letter-spacing: .02em; white-space: nowrap; }
+  .status-badge.critical { background: rgba(208,59,59,0.14); color: var(--status-critical); }
+  .status-badge.high { background: rgba(236,131,90,0.16); color: var(--status-serious); }
+  .status-badge.medium { background: rgba(250,178,25,0.18); color: var(--status-warning-text); }
+  .status-badge.low { background: rgba(12,163,12,0.14); color: var(--status-good); }
+  .status-badge.info { background: rgba(137,135,129,0.15); color: var(--text-muted); }
+  .vtype-chip { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px;
+    border: 1px solid var(--border); white-space: nowrap; }
+  .vtype-chip.slot-1 { color: var(--series-1); border-color: var(--series-1); }
+  .vtype-chip.slot-2 { color: var(--series-2); border-color: var(--series-2); }
+  .vtype-chip.slot-3 { color: var(--series-3); border-color: var(--series-3); }
+  .vtype-chip.slot-4 { color: var(--series-4); border-color: var(--series-4); }
+  .vtype-chip.slot-5 { color: var(--series-5); border-color: var(--series-5); }
+  .vtype-chip.slot-6 { color: var(--series-6); border-color: var(--series-6); }
+  .vtype-chip.slot-7 { color: var(--series-7); border-color: var(--series-7); }
+  .vtype-chip.slot-8 { color: var(--series-8); border-color: var(--series-8); }
+  .verified-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 4px; font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+    background: rgba(27,175,122,0.14); color: var(--verified); white-space: nowrap; }
+  .unverified-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 4px; font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+    background: var(--gridline); color: var(--text-secondary); white-space: nowrap; }
+  .fid { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--text-muted); }
+
+  /* ============ tables ============ */
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--gridline);
+    font-size: 12.5px; vertical-align: top; }
+  th { color: var(--text-muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
+  td code, li code, p code, dd code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+    font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr.clickable:hover { background: var(--page-plane); }
+
+  /* ============ finding cards ============ */
+  .finding { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    margin-bottom: 14px; overflow: hidden; scroll-margin-top: 80px; transition: box-shadow .3s; }
+  .finding.flash { box-shadow: 0 0 0 3px rgba(42,120,214,0.45); }
+  .finding-head { padding: 12px 18px; display: flex; align-items: center; gap: 10px;
+    flex-wrap: wrap; cursor: pointer; }
+  .finding-head .title { font-weight: 650; font-size: 14px; flex: 1 1 auto; min-width: 240px; }
+  .finding-head .asset { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+    color: var(--text-secondary); word-break: break-all; }
+  .finding-body { border-top: 1px solid var(--gridline); padding: 4px 18px 16px; display: none; }
+  .finding-body h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
+    color: var(--text-muted); margin: 14px 0 6px; }
+  .finding-body p { margin: 6px 0; }
+  .finding-body ol, .finding-body ul { margin: 6px 0; padding-left: 22px; }
+  .finding-body li { margin: 3px 0; }
+  .meta-grid { display: grid; grid-template-columns: 130px 1fr; gap: 3px 12px; font-size: 12.5px; margin: 4px 0; }
+  .meta-grid dt { color: var(--text-muted); } .meta-grid dd { margin: 0; }
+  .req-block, .poc-block { background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px 12px; font-size: 11.5px; overflow-x: auto;
+    white-space: pre-wrap; word-break: break-all; margin: 6px 0;
+    font-family: ui-monospace, Consolas, monospace; }
+  .req-block .cmt { color: var(--text-muted); }
+  .shot { max-width: 100%; border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; display: block; }
+  .fix-box { background: rgba(27,175,122,0.06); border-left: 3px solid var(--verified);
+    padding: 8px 12px; border-radius: 0 6px 6px 0; margin: 8px 0; font-size: 12.5px; }
+  .impact-box { background: rgba(208,59,59,0.05); border-left: 3px solid var(--status-critical);
+    padding: 8px 12px; border-radius: 0 6px 6px 0; margin: 8px 0; font-size: 12.5px; }
+  .chain-note { font-size: 12px; color: var(--text-secondary); background: var(--page-plane);
+    border: 1px dashed var(--border); padding: 6px 10px; border-radius: 6px; margin: 8px 0; }
+
+  /* ============ filters ============ */
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0 14px; }
+  .chip { font-family: inherit; font-size: 12px; padding: 5px 11px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary);
+    cursor: pointer; }
+  .chip.active { background: var(--text-primary); color: var(--surface-1);
+    border-color: var(--text-primary); font-weight: 600; }
+  .chip.ver-chip.active { background: var(--verified); border-color: var(--verified); color: #fff; }
+  .finding.hidden { display: none; }
+
+  /* ============ domain asset blocks ============ */
+  .asset-block { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    margin-bottom: 16px; overflow: hidden; }
+  .asset-head { padding: 14px 18px 10px; }
+  .asset-head .dname { font-size: 16px; font-weight: 700; font-family: ui-monospace, Consolas, monospace; }
+  .asset-head .dmeta { color: var(--text-muted); font-size: 12px; margin: 2px 0 8px; }
+  .vuln-entry { border-top: 1px solid var(--gridline); padding: 10px 18px; cursor: pointer;
+    display: grid; grid-template-columns: 86px 96px 78px 1fr auto; gap: 12px; align-items: center;
+    font-size: 12.5px; }
+  .vuln-entry:hover { background: var(--page-plane); }
+  .vuln-entry .vdate { color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
+  .vuln-entry .vtitle { font-weight: 600; }
+  .vuln-entry .vnotes { color: var(--text-secondary); font-size: 12px; }
+  .vuln-entry .go { color: var(--series-1); font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .more-toggle { border-top: 1px solid var(--gridline); padding: 8px 18px; color: var(--series-1);
+    font-size: 12px; font-weight: 600; cursor: pointer; background: none; border-left: none;
+    border-right: none; border-bottom: none; width: 100%; text-align: left; font-family: inherit; }
+
+  /* ============ checklists ============ */
+  .checklist { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px 18px; margin-bottom: 14px; }
+  .checklist h3 { margin: 0 0 8px; font-size: 13px; }
+  .checklist ul { margin: 0; padding-left: 4px; list-style: none; }
+  .checklist li { padding: 4px 0 4px 24px; position: relative; font-size: 13px; }
+  .checklist li::before { content: "☐"; position: absolute; left: 2px; top: 3px;
+    color: var(--text-muted); font-size: 14px; }
+  .checklist li.good::before { content: "☑"; color: var(--status-good); }
+  .checklist li.bad::before { content: "☒"; color: var(--status-critical); }
+  .checklist li.unknown::before { content: "?"; font-weight: 700; color: var(--status-warning); }
+  .checklist .note { color: var(--text-muted); font-size: 11.5px; }
+
+  /* ============ evidence collapsibles (v2 details style) ============ */
+  details.ev { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+    margin-bottom: 10px; overflow: hidden; padding: 0; }
+  details.ev summary { cursor: pointer; padding: 13px 18px; list-style: none;
+    display: flex; justify-content: space-between; align-items: center; user-select: none; }
+  details.ev summary::-webkit-details-marker { display: none; }
+  details.ev summary .lbl { font-weight: 650; font-size: 13px; }
+  details.ev summary .cnt { color: var(--text-muted); font-size: 11.5px; }
+  details.ev .body { padding: 0 18px 14px; }
+  details.ev[open] summary { border-bottom: 1px solid var(--gridline); }
+
+  .empty { color: var(--text-muted); font-style: italic; padding: 8px 0; }
+  .footer-note { color: var(--text-muted); font-size: 11px; border-top: 1px solid var(--border);
+    margin-top: 40px; padding-top: 12px; }
+
+  /* ============ print: flatten all tabs ============ */
+  @media print {
+    header { position: static; } nav.tabs, .filters { display: none; }
+    .page { display: block !important; }
+    .finding-body { display: block !important; border-top: 1px solid var(--gridline) !important; }
+    .finding { page-break-inside: avoid; }
+    .vuln-entry { page-break-inside: avoid; }
+    body { background: #fff; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="head-row">
+    <span class="brand">UNDERTOW</span>
+    <span class="who">Northstar Freight — external recon report</span>
+    <span class="meta">run 2026-12-30 · target 127.0.0.1 · scope 127.0.0.1</span>
+    <span style="flex:1"></span>
+    <span class="coverage-chip warn" title="Full list in Evidence → completeness">⚠ 4 checks skipped · 4 partial</span>
+  </div>
+  <nav class="tabs">
+    <button class="tab-btn active" data-page="dashboard">Dashboard</button>
+    <button class="tab-btn" data-page="domains">Domains</button>
+    <button class="tab-btn" data-page="findings">Findings</button>
+    <button class="tab-btn" data-page="surface">Attack surface</button>
+    <button class="tab-btn" data-page="queue">Manual queue</button>
+    <button class="tab-btn" data-page="evidence">Evidence</button>
+  </nav>
+</header>
+
+<main>
+
+<!-- ======================================================== DASHBOARD TAB -->
+<section id="page-dashboard" class="page active">
+  <div class="stat-grid">
+    <div class="stat-tile"><div class="label">In-scope hosts</div><div class="value">1</div></div>
+    <div class="stat-tile"><div class="label">Endpoints + paths</div><div class="value">136 <small>39 API · 97 web</small></div></div>
+    <div class="stat-tile"><div class="label">Candidates flagged</div><div class="value">209 <small>9 classes</small></div></div>
+    <div class="stat-tile ver"><div class="label">Confirmed live</div><div class="value">15 <small>XSS class · of 104 checked</small></div></div>
+    <div class="stat-tile crit"><div class="label">Graded findings</div><div class="value">64 <small>4 critical</small></div></div>
+  </div>
+
+  <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px">
+    <div class="panel">
+      <h2>Findings by severity</h2>
+      <div class="sev-bar-row"><div class="sev-bar-label">Critical</div><div class="sev-bar-track"><div class="sev-bar-fill critical" style="width:17%"></div></div><div class="sev-bar-count">4</div></div>
+      <div class="sev-bar-row"><div class="sev-bar-label">High</div><div class="sev-bar-track"><div class="sev-bar-fill high" style="width:100%"></div></div><div class="sev-bar-count">24</div></div>
+      <div class="sev-bar-row"><div class="sev-bar-label">Medium</div><div class="sev-bar-track"><div class="sev-bar-fill medium" style="width:79%"></div></div><div class="sev-bar-count">19</div></div>
+      <div class="sev-bar-row"><div class="sev-bar-label">Low</div><div class="sev-bar-track"><div class="sev-bar-fill low" style="width:54%"></div></div><div class="sev-bar-count">13</div></div>
+      <div class="sev-bar-row"><div class="sev-bar-label">Info</div><div class="sev-bar-track"><div class="sev-bar-fill info" style="width:17%"></div></div><div class="sev-bar-count">4</div></div>
+    </div>
+    <div class="panel">
+      <h2>Findings by type</h2>
+      <div class="vt-bar-row"><div class="vt-bar-label"><span class="vt-dot slot-1"></span>Secret / leak</div><div class="vt-bar-track"><div class="vt-bar-fill slot-1" style="width:83%"></div></div><div class="vt-bar-count">15</div></div>
+      <div class="vt-bar-row"><div class="vt-bar-label"><span class="vt-dot slot-2"></span>Misconfig</div><div class="vt-bar-track"><div class="vt-bar-fill slot-2" style="width:100%"></div></div><div class="vt-bar-count">18</div></div>
+      <div class="vt-bar-row"><div class="vt-bar-label"><span class="vt-dot slot-6"></span>Access</div><div class="vt-bar-track"><div class="vt-bar-fill slot-6" style="width:78%"></div></div><div class="vt-bar-count">14</div></div>
+      <div class="vt-bar-row"><div class="vt-bar-label"><span class="vt-dot slot-4"></span>Outdated</div><div class="vt-bar-track"><div class="vt-bar-fill slot-4" style="width:67%"></div></div><div class="vt-bar-count">12</div></div>
+      <div class="vt-bar-row"><div class="vt-bar-label"><span class="vt-dot slot-7"></span>Injection</div><div class="vt-bar-track"><div class="vt-bar-fill slot-7" style="width:28%"></div></div><div class="vt-bar-count">5</div></div>
+      <p class="section-sub">3 more types with 0–2 findings in the generated report.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Top 5 — most likely to be exploitable first</h2>
+    <table>
+      <thead><tr><th>ID</th><th>Sev</th><th>Finding</th><th>Asset</th><th>Status</th><th></th></tr></thead>
+      <tbody>
+        <tr class="clickable" onclick="jumpToFinding('ns-001')"><td class="fid">NS-001</td>
+          <td><span class="status-badge critical">Critical</span></td><td>Environment file exposed</td>
+          <td><code>127.0.0.1/.env</code></td><td><span class="unverified-badge">unverified</span></td><td class="go" style="color:var(--series-1);font-size:11px;font-weight:700">view →</td></tr>
+        <tr class="clickable" onclick="jumpToFinding('ns-002')"><td class="fid">NS-002</td>
+          <td><span class="status-badge critical">Critical</span></td><td>Spring actuator env/heapdump exposed</td>
+          <td><code>/actuator/env</code></td><td><span class="unverified-badge">unverified</span></td><td class="go" style="color:var(--series-1);font-size:11px;font-weight:700">view →</td></tr>
+        <tr class="clickable" onclick="jumpToFinding('ns-003')"><td class="fid">NS-003</td>
+          <td><span class="status-badge high">High</span></td><td>Reflected XSS</td>
+          <td><code>/search?q=</code></td><td><span class="verified-badge">✓ confirmed · browser-fired</span></td><td class="go" style="color:var(--series-1);font-size:11px;font-weight:700">view →</td></tr>
+        <tr class="clickable" onclick="jumpToFinding('ns-004')"><td class="fid">NS-004</td>
+          <td><span class="status-badge high">High</span></td><td>AWS access key ID in client-side JS</td>
+          <td><code>tracking-widget.js</code></td><td><span class="unverified-badge">unverified</span></td><td class="go" style="color:var(--series-1);font-size:11px;font-weight:700">view →</td></tr>
+        <tr class="clickable" onclick="jumpToFinding('ns-005')"><td class="fid">NS-005</td>
+          <td><span class="status-badge high">High</span></td><td>Reflected XSS (JSON context)</td>
+          <td><code>/api/v1/search?q=</code></td><td><span class="verified-badge">✓ confirmed</span></td><td class="go" style="color:var(--series-1);font-size:11px;font-weight:700">view →</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ======================================================== DOMAINS TAB -->
+<section id="page-domains" class="page">
+  <h2 class="section-title">Domains &amp; assets</h2>
+  <p class="section-sub">In-scope = <code>scope.txt</code> (127.0.0.1) · no exclusions given ·
+    scope never expanded beyond what the engagement provided. Each asset lists every finding
+    against it — click any entry to jump to its full detail.</p>
+
+  <table class="panel" style="padding-bottom:6px">
+    <thead><tr><th>Domain / host</th><th>Tech stack</th><th>Open ports</th><th>Findings</th></tr></thead>
+    <tbody>
+      <tr><td><code>127.0.0.1</code></td>
+        <td>Apache 2.4.49 · PHP 7.4.3 · Laravel · WordPress 5.4.2 · jQuery 1.12.4</td>
+        <td>22, 40000 (http)</td>
+        <td><button class="chip" onclick="showTab('domains'); document.getElementById('asset-1').scrollIntoView({behavior:'smooth'})">64 — view below ↓</button></td></tr>
+    </tbody>
+  </table>
+
+  <div class="asset-block" id="asset-1">
+    <div class="asset-head">
+      <div class="dname">127.0.0.1:40000</div>
+      <div class="dmeta">Apache 2.4.49 · PHP 7.4.3 · Laravel · WordPress 5.4.2 — no TLS endpoint;
+        TLS checks correctly absent · main app + portal + API on one host</div>
+    </div>
+
+    <div class="vuln-entry" onclick="jumpToFinding('ns-001')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge critical">Critical</span></span>
+      <span class="fid">NS-001</span>
+      <span><span class="vtitle">Environment file exposed</span><br>
+        <span class="vnotes">APP_KEY, DB/Redis/AWS/Stripe credentials served verbatim at <code>/.env</code></span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-002')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge critical">Critical</span></span>
+      <span class="fid">NS-002</span>
+      <span><span class="vtitle">Spring actuator env/heapdump exposed</span><br>
+        <span class="vnotes"><code>/actuator/env</code> + <code>/actuator/heapdump</code> — full runtime secrets, 11 endpoints total</span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-003')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge high">High</span> <span class="verified-badge">✓ browser-fired</span></span>
+      <span class="fid">NS-003</span>
+      <span><span class="vtitle">Reflected XSS</span><br>
+        <span class="vnotes"><code>/search?q=</code> reflects raw into HTML body; alert fired in real browser</span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-004')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge high">High</span></span>
+      <span class="fid">NS-004</span>
+      <span><span class="vtitle">Cloud/payment keys in client-side JS</span><br>
+        <span class="vnotes">AWS key, Stripe live secret, Slack webhook in <code>tracking-widget.js</code></span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-005')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge high">High</span> <span class="verified-badge">✓ confirmed</span></span>
+      <span class="fid">NS-005</span>
+      <span><span class="vtitle">Reflected XSS (JSON context)</span><br>
+        <span class="vnotes"><code>/api/v1/search?q=</code> echoes payload verbatim; consumer-dependent execution</span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-006')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge medium">Medium</span></span>
+      <span class="fid">NS-006</span>
+      <span><span class="vtitle">User data via API with no authentication</span><br>
+        <span class="vnotes"><code>/api/v1/users?id=</code> returns emails + API tokens anonymously</span></span>
+      <span class="go">view →</span>
+    </div>
+    <div class="vuln-entry" onclick="jumpToFinding('ns-007')">
+      <span class="vdate">2026-12-30</span>
+      <span><span class="status-badge low">Low</span></span>
+      <span class="fid">NS-007</span>
+      <span><span class="vtitle">Server header discloses versions</span><br>
+        <span class="vnotes">Apache/2.4.49 + OpenSSL/1.0.2k banners — both have known CVEs</span></span>
+      <span class="go">view →</span>
+    </div>
+    <button class="more-toggle" onclick="const t=this; t.style.display='none'; t.nextElementSibling.style.display='block'">show all 64 findings for this asset ▾</button>
+    <div style="display:none">
+      <div class="vuln-entry" onclick="jumpToFinding('ns-002')"><span class="vdate">2026-12-30</span>
+        <span><span class="status-badge high">High</span></span><span class="fid">NS-008</span>
+        <span><span class="vtitle">.git directory exposed</span><br><span class="vnotes"><code>/.git/HEAD, config, index, logs/HEAD</code> — source history downloadable (git-dumper)</span></span><span class="go">view →</span></div>
+      <div class="vuln-entry" onclick="jumpToFinding('ns-002')"><span class="vdate">2026-12-30</span>
+        <span><span class="status-badge high">High</span></span><span class="fid">NS-009</span>
+        <span><span class="vtitle">Database admin panels exposed</span><br><span class="vnotes">Adminer 4.8.1 at <code>/adminer.php</code>, phpMyAdmin 4.9.5 at <code>/phpmyadmin/</code></span></span><span class="go">view →</span></div>
+      <div class="vuln-entry" onclick="jumpToFinding('ns-002')"><span class="vdate">2026-12-30</span>
+        <span><span class="status-badge medium">Medium</span></span><span class="fid">NS-010</span>
+        <span><span class="vtitle">Outdated JS libraries</span><br><span class="vnotes">jQuery 1.12.4 (CVE-2020-11022/23) · Bootstrap 3.3.7 (CVE-2019-8331)</span></span><span class="go">view →</span></div>
+      <div class="vuln-entry" onclick="jumpToFinding('ns-002')"><span class="vdate">2026-12-30</span>
+        <span><span class="status-badge info">Info</span></span><span class="fid">NS-011</span>
+        <span><span class="vtitle">No CDN/WAF fronting the host</span><br><span class="vnotes">direct-to-origin exposure, no edge filtering layer</span></span><span class="go">view →</span></div>
+      <p class="section-sub" style="padding:8px 18px">… the generated report renders all 64 per-asset entries here …</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================== FINDINGS TAB -->
+<section id="page-findings" class="page">
+  <h2 class="section-title">Findings</h2>
+  <p class="section-sub">Graded recon findings, ranked most-likely → least-likely vulnerable
+    (absolute rule: the ranking is the report's primary view, not raw counts). Evidence tiers are
+    labeled on every card: <span class="verified-badge">✓ confirmed</span> = a payload proved the
+    issue live during verification; <span class="unverified-badge">unverified</span> = graded recon
+    evidence — confirm before reporting as exploitable.</p>
+  <div class="filters">
+    <button class="chip active" data-sev="all">All 64</button>
+    <button class="chip" data-sev="critical">Critical 4</button>
+    <button class="chip" data-sev="high">High 24</button>
+    <button class="chip" data-sev="medium">Medium 19</button>
+    <button class="chip" data-sev="low">Low 13</button>
+    <button class="chip" data-sev="info">Info 4</button>
+    <span style="flex:1"></span>
+    <button class="chip ver-chip" data-ver="1">Confirmed only (15)</button>
+  </div>
+
+  <div class="finding" id="f-ns-003" data-sev="high" data-ver="1">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-003</span>
+      <span class="status-badge high">High</span>
+      <span class="vtype-chip slot-7">Injection</span>
+      <span class="verified-badge">✓ confirmed · browser-fired</span>
+      <span class="title">Reflected XSS — unescaped output in HTML body</span>
+      <span class="asset">GET /search?q=</span>
+    </div>
+    <div class="finding-body">
+      <h4>Summary</h4>
+      <p>The <code>q</code> parameter is reflected into the HTML body of the search results page
+        without output encoding, allowing arbitrary JavaScript execution in the context of the
+        application's origin. Confirmed by payload reflection (30/30 mutation battery intact) and
+        by a real browser executing the payload.</p>
+      <h4>Vulnerability details</h4>
+      <dl class="meta-grid">
+        <dt>Type</dt><dd>CWE-79: Improper Neutralization of Input During Web Page Generation (reflected)</dd>
+        <dt>Endpoint</dt><dd><code>http://127.0.0.1:40000/search?q=</code></dd>
+        <dt>Parameter</dt><dd><code>q</code> (GET query)</dd>
+        <dt>Context</dt><dd>HTML body — no encoding on reflection</dd>
+        <dt>Source</dt><dd>gf xss candidate → <code>verify/xss.py</code> (sitemap discovery)</dd>
+      </dl>
+      <h4>Steps to reproduce</h4>
+      <ol>
+        <li>Open the URL below in any browser (or run the curl and inspect the response body):
+          <div class="poc-block">curl -sk 'http://127.0.0.1:40000/search?q=%3Cscript%3Ealert(document.domain)%3C%2Fscript%3E'</div></li>
+        <li>Observe <code>alert(document.domain)</code> fires — no authentication required.</li>
+      </ol>
+      <h4>Proof of concept</h4>
+      <div class="poc-block">&lt;script&gt;alert(document.domain)&lt;/script&gt;</div>
+      <img class="shot" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABQAAAAL1CAIAAAAXft6EAAAQAElEQVR4nOzdebwd8+H/8QlRaisR+9rad7XV3loSYmkpvi2qaikJFdrYl29VLUWJPbEEidQexL4rDWIPjcae2GKptWrffu/e6fc4vyu5EhLifp7PPzzmzpk7Z87MxOO85jPn3I6rrbZaBQAAAO3dZBUAAAAUQAADAABQhI4V4+CTTz5ZZpllvvWtb3Xu3Pmzj7788svvv//+sGHDOnToUAEAADBJas8BPP3001955ZVbbbXV008/XX05qd933303iTu2BRZZZJEs88ADD1QAAABMkv5zC/Qpp5zytxbXXHPN0Ucfvdhii1Vf1Omnn/7zn/+81cwMnGblCy64YPXVyqjsBRdc8K9//WtcFv7Rj340ePDgsT2al/Dwww+38et5NMtUAAAATKr++xngSy65ZPXVV//d7373ySefHHXUUdNNN131zZcx2xNOOOH111+vvrQx3vn8BZYBAADg6/L/3QL9j3/849RTT+3Xr98CCyxw//33Z84NN9zQv3//jI5OPvnks8wyy1ZbbfXaa6/NPffcv/3tb5dYYol///vfl1566YABA7Jkz549F1988XnmmeenP/3pmmuumTnJ6bfeeqt3797TTDNNftx///3fe++90aNH/+EPf8jaktwZeb7yyivrpx40aNB555134YUXjnEr65uZszFzzDHHDDPMkInTTjutfmi55ZZLsfft23f99dfPGOwbb7zRo0ePzD/iiCM6deq0yCKLNN8Cvdtuuy288MLZjMTqhx9+mF/MS55//vn32muvaaedNs+STcpiGa8eOHBgBQAAQDvy/wVwhw4d0q7vvPPO448/3pi59tpr77333i+++GLSMdGYweE07bBhw3bYYYe55pqrV69eL7300jXXXHP88cdXLbdAp06Tso1fTyqnS2+88cZDDz30scceq2d+9NFHN9988zrrrFMH8PLLL5+svfbaa9ve1imnnLJ79+4zzzxzMvW555676qqr/vsaOnZMe++4447vv//+97///XpmtrnO5lYrWWyxxdLqDz74YPo8qbzrrrs+8cQTO+20UyI/m5qJCgAAgPbov7dAb7LJJhn2vPXWW3/yk58cd9xxb775ZmOJiy++OPWbiUceeSTz11hjjamnnvpPf/pThlVvv/32pG/Xrl2r8Zeh48TqTDPNlOmsYejQoZ/7Yd38yieffJLezqauvvrqjfnp9iRx6jfT9cB1GzLkm/qtl8xQdgUAAEAZ/jsCfMkllxxzzDFjXCLB2fxj586dMwic8dvGnFGjRlXjb+TIkRln3mCDDc4555xE9WGHHdZ46OSTT15yySUzkfHblHZj/muvvVZPJJUzHN2Yn/Hk0aNHV+Om0fYZzfa1VQAAAOX4/D+D9PHHHzf/+PLLLz/zzDNbbrnlGBfOCO3nrqHh+uuv79at2wsvvPDee+9lULcxf+eddx7j8jPOOGM9Mf300zd/tdXY1j9exrjlAAAAtBuTjefy1a233tqxY8df/vKX9Y/zzjvviiuu2Hj01VdfnX/++Vv9SsZa06vNY7a1q666au65505L33LLLePSnz/5yU86dOgwyyyzrL766vmVaoLKQPe00047zzzzVAAAALRH4x3Ab7755u6777744otfccUVGbY9/vjjm//8z/nnn7/qqqvWf1U447SN+WefffYee+yRmf37929e1e23355gvvzyy8fxqW+44YZ+/fpd1aKNJddee+1TTjnl6KOPzvRBBx2U6Q033LDtlY8YMSIb85e//CUbueeee7Z6NOPe1ecZl2UAAAD4unRYbbXVqq9P9+7dl1pqqbHd89xQf59zhp1HjhxZfR2WXnrpd9999+GHHx7bAosssshUU031wAMPVAAAAEySPv8zwBNPho67devWt2/fapI3bNiwZZZZZsUVV2we7m7I2O/777+fZTp06FABAAAwSfraAnj//fdfb731hgwZcs0111STvJTt547uql8AAIBJ2dd8CzQAAAB8Ncb7S7AAAADgm6jD9ddfXwEAAEB716FTp04VAAAAtHdugQYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAifBrACy+88MCBA4cPH96rV68KAAAA2peOjakddthh1lln7dat2zPPPFMBAABA+/JpAKd+H3roIfULAABAu/RpAHfs2PHjjz+uAAAAoD3672eAZ5pppsUXX/zZZ5+tAAAAoD36TwCfcsopjz766KuvvnryySdXAAAA0B79J4B32mmnNddcs1OnThtvvHEFAAAA7dF/b4F+8MEHR4wYsfTSS1cAAADQHn36JVgffPDBVFNNVQEAAEB79GkAf/jhh5NNNlkFAAAA7dGnxfvSSy8tssgiU0wxRQUAAADtzqcBfMYZZ8w666wvvPBCr169KgAAAGhfOnTq1KkCAACA9s6HfgEAACiCAAYAAKAIAvhrtvnmmz/wwAPVV+Xqq69+pcUWW2xRTTTTTDPN8OHDl1xyyc8+NOOMM+bZF1xwwaod6d27d79+/aoJbbzOjWOPPfaQQw6pJhlDhgzZYYcdKgAAmJR8kQBOvaRhMnHBBRfsvffe1dcqb7Kvu+66TDz55JMrr7xy9UWlNNZff/1evXoNGjSo+go9+uijAwcOHMeFf/zjH48YMaL6Erp16zbTTDM9++yz1Zd2+OGHn3322WN8KLvx3nvv/fvf/159o0w55ZQ5scfY7V+L8To3EsBbb731vPPOW42P733ve6NHj15qqaWqCe38888f9xPgxhtv3GWXXcZx4VxrSOqvsMIKo0aNqgAAYHx0rPhaPdCiakemm266X/3qV9ttt13FlzNe50Zq8NZbb915553H65rU7rvvfu211z744IPVhHbCCSdUAAAwiZmQt0AnezLm88QTT2Qw6qWXXlpjjTWqlnHCc845p14gQ6wZp20snzffd91113PPPTd48ODvfve7jfmXXnrp0Ucfnf/edNNNeVu/0UYb9ezZ85577mkskLjKQGiHDh3a3p7NNtssg8PLLLNM9aVNM80022yzzWWXXbbBBhvkx5VWWimbl23LgOG5557bWCztd9xxxw0fPnzkyJFnnXXWwgsvXM/Prnj++ed79Ojxt7/9LS/5mmuuycz55psvm3fnnXe2ipwhQ4acd955119//dChQ88888ysMzMXW2yxLLzffvvNOOOM17XI3sv80047Lc+43HLLtdrg2WefPUchK8/uTRdtvvnmn/cSx+NwbLnlltmATGQ/1Buz1lprNZZfd911P/roo7/+9a/NK99tt90eeuihDGnuv//+zfMPPPDA7K6sNifJzDPP3Ji/0EILXXjhhTlb8mheSD0z44RZTz2dMcALLrggE8cff3wS7pFHHrn44ovPOOOM/MovfvGLepn555//oosueuqpp3Ja/u53v6tnZhT9scceO+mkk66++urMb9wKnl+/4oorMpGH8opOPfXUqk0Za83y2V3ZLfPMM09jfo5U1pwx9rvvvnurrbaqZ95xxx1Zf86KvJYbbrghz1uflmM7TGM7N7IH8hqvuuqqYcOG5STJYH6rR9dbb70xbm2eaK+99rr99tszyt2YmeHfTTfdtHfv3o052XVZyQstmkN6jIejGtO5UbUc02z8M88803wLdH3re/ZqHrrvvvtyJtfzDz300MxZYIEF6ls5Iid8zqsc0x133LE++QEAYEL5IgH82muv9enTJxMJgLzLr2f+4Ac/yHvZgw8++Ic//OEUU0wx+eSTt72SNG337t0PO+ywFVdcMfUycODA5qDN+/I///nPyaqsNtkwYMCAOeaYo3GH88Ybb5yc+OSTTzKdlsh01XJjZCKz+SlmnXXWlOH0009fjYNsQN7f33vvvZdffnnz/GzDKaec8vDDD2dsLTVy//33Z+ZBBx309NNPZ3tSIM03qfbv3z+lkdDNQ2me5rfv2SfLL798ly5d8nr/+Mc/Vi1Ddl27ds3L/OzGpAcSZquuuup3vvOd7KLM+cc//pGFM52d37VF3SGDBg3KC7zkkkvSNimWPHu9hqmnnvrVV1/dZZddVl999fRGKjEF0sbLH6/DkVjNBmRHJdHrjUn/NBZOAWaZ5pWni/bZZ5+86m7dujXfYJxduskmm+Sps4YPP/wwMV/P79y5c45pNmPDDTfMAq+//nrVpjfffDNrzu7Kr+y5556//vWvM3OGGWbISnIhZp111unVq9e2227785//vF6+U6dOjz/+eH4lqXbEEUdkX2XmT3/60zxdJrLTsj2pr7afNCH6/vvvr7LKKtkb2cn1zFwoSZfmLErC5dJP/kXkn0P9UP6lZCdsvfXWdR/WbTy2w9TGubHsssvmteTF5lXkTGt+KFeF5pprrvrl1KaaaqpcuMl+yHm79tpr53JAtrnxaH49R7Ax/JvT9cgjj8zLWXDBBXPtoHHJqe3D0ercyJwc6Gx8rjt8duO//e1v5/pI1rNli8zJBZEsnMNx+umn1+dSjmauUOR8zpbn3132c646NZ+N2Xt5NIk+MT53DQBA+/ZFboF++eWXDzjggEykSxszM7CWAasME2U6HdWIjbFJAOStbcaOqpY3wXnrnDfQeTteP5ox0gyEZuLFFplIYmWdqcq55547dZGWqJe8s0XVMpTU6ilOalGNm6OOOir/zRvuxpwEUnogb/czZJfpjH01Hsr7+KTpLLPMkuS+8sor65kZ703tpE/qt/7J5ub15x18rg68++67mb7tttva3piMwWYnZ+Lss89OR7Wx5DUt0jnrt8goYq4IZCAx4/B5unqZ5F/29iKLLJK9N7b1jO/haEMi8K233mqek3Pj5ptvThlWLXcEND5lnQsZOWHqeM6uvuWWW3LNIutPi37wwQf1OVa1XG5o+xnTS7l4kdbNFYqk45xzzpmZqaZpp502I8ZZVRbIQP1mm21Wb0MGqE8++eSqJaWytRkIbT644yK/kiHcJGWOdcotL7CenxMgBZvEzdWZDALnBaYP87ryUAbA05Aff/xxjsLSSy/9ox/9KDPH9zBVLedGfQjStBmYbX7ojTfeqFqu+9Qh+tvf/jZpnSrOy8zEZy8P5TxpvlP9Wy2Suynh0aNHZyi4nt/24Rivc+PMM8/MnsnKM0ie07Vxb0grGSv+Q4v8m8o+3GOPPXJ65Md6zP/888+vF6svJAEAwLibYLdA533zv/71r3o6b3A/d/nUY0Ys628kzmBOkrL5+3syp9Xyee+bpMk4aoZGM2aVEdFqIptssskyjp23/nldreIhafHvf/87KZL5jUDN4Fv+O8aBr6olusb20GdlVLCeyM7Jjv3cm73T1Vl5hs6yZHZR1TKal/jPQNlLLfJasofbWMP4Ho42ZIy6eRCyahlxbZwSjz76aGN+XlpjOLFup1zdqFru1802V+Ms+zb/zZHKFRg+RAAAEABJREFU8GamczmgXkkGgbPl9YtKXs4xxxz18nnS9957LxNvv/121XI5oxpPqceqJV/rH59++ul6IrsxFVrfm1C17IrMqaczxJ0nzX/r6Xojx/cwVU3nRl5vvZKG6aefvs7L+sfUbE7gnKhZc+O3GjLEnWPRPHSfvZTB8+WXX37YsGG5oNC4ObztwzFe58Y///nPxqtovuN9bPJa8q8vhzVndXZOBQAAX84Ee0+Zd8+N9/rNA1P1m9d6OqNtjfl5S92zZ8+ZmjQGdqr/S5pml19+ebJho402ymhbfc/zxJah3SWXXDJDhRnWS3JntGqTTTapb+2+7777MqSWR4899tiExIorrpiZ9Vcrj+0LdT/7itqQYqwnsluSCo2gakw0ZLQz4ZqCyt7L/sk1guyiPNd+++2X0bOE+nzzzZeVtHr2LNkqJ8b3cLQho6nNHyGuWs6Nxt3gjZOkarmVoB6trVrGVKv/u3yQywrJ789mf86lRF093XwujVFW8vjjjze/olVWWaXtX8nwbDVu6uprfAS3cbyyGzOz0aVJ7rZLvu3DNL4WW2yxNHnd9nHEEUd8//vfv+222+oPYB933HGNDxHkcGS0ufnTvLVLLrkkw8IrrbRSRq0bV3bGdjhq47XNjejNHqu/Sb7W6sTOc+VMznBxNjv/3s8+++z8W6tH7wEA4MuYYAF86aWXLrvssksvvXTV8m1YjfmJkCWWWCJjcZleZ511GvMHDBiQhqxTOYWct93NX8/zWXmLfNFFFyUVFlhggeY2a8OX/xKsvLnPk2688cZrrbXWM888c+SRR9ZfgrXppptmkDMjrumEDMTVMfnII4/kx3333bce/8yvZDCt+kLypj+jo4ntrbfe+tprr23Mf+65577zne80/xHd448/vkuXLqeffnrCe88998w21PM7duw4cuTIO++8M4Ocv/zlL1t9JDtDf63+2M/4Ho6qJQKTbZ/9mqKbb745mdr8J6kuu+yy7I06cZs/W5sh9OzPOoq22267IUOG1COEucCRPb/XXnvVi+288871RF5R2ix1lG1bddVV2968XL/IZmTgt/4xL635m7rGKIcyVVafw62kvtKTjR+zJbkmstNOO2U6p3fjg745AVL13bt3z/Tiiy+erc3508Yztn2Yxtfaa6/d6u76jHWfeOKJKf8M7WZ8eNCgQfVhzS7NkPtVV13VvHBGert27Vq1/EWx5u+FHtvh+ALyf4YcvlwX6NatW/2VY7VcJki9N37MfsvAeMZ+N9xwwyw5cODARtW3Lak/7n9OCQCAAk2wAL7rrrv22WefvFXNe9kUYGNcKAOnKaKhQ4emWpu/gCdvcPv375/uyvKjR49ufF9uG7LyvEu+6aabmseO2jBeX4LVtoRlBlqTRhlrrVq+6Djdks3IiFnfvn0bn5XdZptt8nKyK/JQ79696ztsx6b+MqQ99tgjBVh//20jSjOImhrMU7zxxhuN78utWkae08N5unr9mbPrrrvmssIZZ5zR6rkSxtna9FgiM+33zjvvND960EEHZWwwtdn4uOkXOBw5sgm2+quwm79l+q233spwfa4+NOYkdZJhF154YfZM8xrypOnDnB5ZSQ5To43TkBlsz+WDeuWNT9gmQdNv999/f79+/Rq3H49N2i9XLnICPPbYY1lJ9sNss81WfZ7s1WOOOSbL159rbcj1hVYfuN12221zvHIscgI0vqs5r/1nP/tZmi2XKs4666ycM7feemsbTze2w9TGuTE2GaTNaTm2vxucnZwNzt7Iv8Hsw0xnsz+7WK6h1HeMp+EbxTu2wzFG9fdXR7anR48emWj+EHsOSvZMNubcc89t/gBwnz591ltvvfqpZ5xxxhEjRuT1pmbH9+8zbbnlltnUCgAAxqJD4+7NCSsdlQRq+93/+Jpmmmnyznj77be//vrrq/Yr6ZWMGWOffFNkLDHlk1Jq9XXQTDzHHntsBlcbfyaqDYnbjF0vu+yyn72jfuJJ1j7++OMZt2/+nrkJa4YZZqj/zlbj68QBAKCVL/It0F+XvLnP4GT7rt/24fnnn//cEUsmrPrvQo+jVOJXWb9fjS5dumS0X/0CANCGb0YAzznnnA8++OArr7zym9/8pgK+hG/0zQVtuLBFBQAAYzexboEGAACASYo/rQkAAEARBDAAAABF+CIBvOCCC9Z/iOiCCy7Ye++9q6/K4YcffvbZZ7eaucMOO1x33XVVyx8vbf7bs+Nl8sknP+2000aNGjVixIh99tmnAgAAoN35Jn0L9MSz7777Lr744htssMGss87ap0+fZPDgwYMrAAAA2pEJeQv0dNNNd9xxxw0fPnzkyJFnnXXWwgsvXM8/8MADMzPjq+ecc87MM89cz8xwbn6sp9dff/2M39bTN9544xlnnHHVVVcNGzbsvPPOm2mmmTJzyy23zDDvRhtttNJKK13XYq211vrc7dlss82y5DLLLDMuS/bt2/ehhx666aabBg0alKerAAAAaF++SAC/9tprGSbNxBVXXHH33Xc35vfv33/22Wfv0aPHyiuvfMcdd6SHM3PnnXfeZJNNevbs2bVr1w8//HBc/krnsssuu+2226666qqdOnXK2jInqZxfv/zyy4cOHdq1RUq1Xvjvf//7xRdfnIl+/fo9//zzzevJcO5yyy03/fTTt/10M8www9xzz50C/9Of/tS9e/eE+iKLLFIBAADQvnyRW6BffvnlAw44IBMDBgxozMx47w9/+MO061NPPZUfTznllHr+xhtvfOGFF9a9euSRR95yyy3p0hdffLGN9Q8ePLhe4P77719ooYWqNt3ZIhOHHnpoq4dOalF9ntlmmy3/ffPNN1dbbbUMUGdT62FnAAAA2pMJdgv0XHPNlf/W9dusc+fOr7/+ej1dZ22GW9te1auvvlpPfPDBB1NNNVU1kWVAO/+dccYZE8Dbb799RozfeOONCgAAgPZlggXws88+m/8utdRSreZnuHjOOeesp7/3ve9V/xfJ77///hRTTFHPn2aaaaqvT7I8xbvooovWP2Yo++mnn64AAABoXyZYAD/yyCO33HLLvvvuO/XUU+fHtdZaa/nll69a7mfeYIMN6u++2m677YYMGfLPf/4z048//vgSSywxwwwzZHqdddYZl6d44YUX5ptvvvqjxeNi3L8E66yzztp00007dOgw66yzdu3a9fTTT29+dLfddttll10qAAAAvskm5LdAb7PNNi+99NJdd931yiuv9O7d++23365aPoh70UUX3XzzzaNGjZp++ul33HHHeuFzzjknM4cOHXr++ednNHhc1p9fmXzyybOerH/zzTf/3OXH8Uuw4uCDD7766qsffPDBbMwBBxwwaNCg5ke33HLLTTbZpAIAAOCbrEOnTp0qxi5j1I8++uj+++8/Lt9fDQAAwCTri3wLdFG6dOny2GOPqV8AAIBvOiPAAAAAFGFCfgYYAAAAJlkCGAAAgCJ8MwK4S5cur7S44447qknDFltsUW9S9+7dGzM333zzeqY/mwQAADCp+SIBvOCCC6bxMnHBBRfsvffe1cR3/fXXzzTTTGN7rhtvvHHcg7Nfv36HHHLICiusMGrUqOrLefbZZ7NVffv2bcy58MILM2f48OEVAAAAkxi3QAMAAFCECRnAa6yxxvPPP9+jR4+//e1vd9111zXXXFPP33333fPjc889N3jw4O9+97uN5TMSe+edd7788suPPfZYt27d6pkZzt1tt90aC2SQuY1nPPTQQ6+77roFFlhghx12uK7FdNNNVz/0i1/8Iqt6ocU4DlOff/75Rx55ZAUAAEB79EX+DvBrr73Wp0+fTFxxxRXPPvts80NTTDHF8ssv36VLl3fffXfVVVfNnJ49e3bv3n2fffa5++67U7YDBw5cbbXVPvnkk65du6ZRt9lmm9tvv3222WabffbZq/G3//77Vy3NfPHFF5900kmN+cngpOyBBx6Yfv74449XWmmlxkOJ5DfffDNV3K9fv1ZrW2qppaaccsoKAACA9uiLBHDGbA844IBMDBgwoNVDHTp0OPjgg1O/mb7tttvy36222uqMM8649NJLq5ZeHTly5A9+8IOhQ4dOM800SdM555xzqqmmeqZFNeF8q0Xnzp1TwqNHj04hNx7KMG898cc//rHVby266KIVAAAA7dQE/gzwRx999NRTTzXPmWWWWfbee+/6u5Ez7vrtb3973nnnzfwk8Yknnrj99tuPGjUqg8NLL710NeHkuX79619nLHrYsGFPPvnkFltsUQEAAFC2CR/Area89NJLPXv2nKlJPQb7ySefHHPMMWuvvfaGG274zjvv1EPK8f7772fwtp7OKHHzqj744IPJJhvDBmdVn515ySWXbL755iuttNItt9xy+OGHVwAAAJRton8L9IABA3bZZZeFFlqoavmEcKK0/pztCiussOSSS2biwQcfHDlyZIcOHerlM51qzY9ZrP4UccPw4cNnb9HqKdLYiy22WPOcLNO1a9dMZPg366/GzUT9Eqxll132kEMOqV8yAAAAX72JHsAnnXRS//79k8HJ1NGjR2+11Vb1/Ommmy4zX3nllaeffnr++ec/7LDD6vlHHHFE0vf+++/v16/fE0880byqe++9N2sbMmRIfqv5ruY+ffqst9569V3WM844Yz1zzz33rOd07959r732GpdNXWqppepQnxgWXXTRHj16zDfffBUAAABfhw6dOnWqGH8p8BNPPLFq+Wavvn371jMzvl1P/+///m/zt1LHn/70p3XXXXfFFVf84IMPKgAAAL5yAvgrkoHrBPN5551XAQAA8HUQwAAAABRhon8GGAAAACYFAhgAAIAifG0BfPjhh59zzjlVMWacccZXXnllwQUXrL4Sf/jDH+ovwT7++OOriWaaaaYZPnz42P6205AhQ3bYYYeqHendu3e/fv2qCW28zo1jjz32kEMOqSYZE2mfAADAxPBFAjjv1PN+PRMXXHDB3nvvXX0lJtST5s16+mGFFVYYNWpU9RV67733+vTp89prr43Lwj/+8Y9HjBhRfQm///3vZ5pppksvvbT60trYmF69et17771///vfq2+aG2+8cZdddqkmDeN1biSAt95663nnnbcaHx06dLj//vu7d+9eTWh//etfr7vuunFcOJe9zj777HFc+Ov6pwoAQDvWseIr8fbbbx9wwAFVOzLddNP96le/2m677Sq+nPE6N1KDt95668477zxel4F+/vOf579nnnlmNaENHjy4AgCAb4gJeQv02muvffPNNz/33HO33XZbphvzF1pooQsvvPDJJ58cPnx4xq8a8zt27JjhoKeffvqWW25Zbrnl6pkzzDDDGWecMXLkyH/84x+HHXbY5JNP/rnPu9lmm2UMaplllqm+tGmmmWabbba57LLLNthgg/zYuXPns84666GHHsrg85133tk87Lb77rtnzjPPPHP55Zevt9569cw11ljj+eef79Gjx9xZEc0AABAASURBVN/+9re77rrrmmuuqeefc845N9xwQ6vbXHv37n3TTTddccUV2WnZ/oUXXjgzF1tssUzvt99+M84443Ut8kSZ37Nnz7/85S8bb7zxZ3dIFs7Ks9szGPuHP/zhc19jVphty/JJl+9+97uN+fvuu++VV155wgknZHsee+yxrGpsG1Nbd911P/roowwANq98rbXWuuOOO3JMzz///CmmmKIx/yc/+Ul2V540Q68Z02vMH+O50Xx7/Prrr59Hq5Y/vHzfffdl5VlPFsgZ8uc//7leZv7557/oooueeuqpjEX/7ne/q2dOOeWU2eHHHHNMDtCjjz6ac6mef+ihh+aFLLDAAjvssEP9olLy1djloOcYZctzsOaZZ57G/DGeqMcff/y11177yCOPXHzxxXk0W/6LX/wi82efffa8unoPJF8333zzxnrGeG7kBV599dWDBg26/fbbm/911LIPG6dcK61O4FqGfzPcnTM5Q831nGxVVvJCi+aQzq447rjjcizyurJ8fU5WYzo3MnOTTTbJ3svLb74Fur6d+9RTT81DOV45eer5W265ZeZstNFGK620Ur3bc6pULQPI+++//9xzz10BAMDE90UC+LXXXuvTp08mEgZ33313PfMHP/jBwIED85Z9+eWXP+200/LuP1lStTRkYiBJsOGGG+Yd8+uvv95Yz6qrrppaSCq/+uqrjXJLQkw//fR5+77TTjv98Ic/3Guvvdp40tqss86aQshvVeMg77wTFXnf3+qDi3k7fsoppzz88MMZW3vggQfuv//+qiU755xzzp/97GczzTTTrrvumt6rF04zpMeSPcsuu+zpp5/e/NSpvuyBLl26rLjiin/84x/rmXn339w8DSnMgw46aM0110xXDBgwIBGVnOjatWvWnNfbtUWdhamvl19+OV2UGj/iiCOaP3Y79dRTZ/n0f3Z7dtqPf/zjauzyirp3757ls3k5KDlkqaPGo9nyzMz2LLLIIgmwsW1MY+OTSc0rn2OOOXLcU1aJnOzhRGY9P3vppJNOypHNk2b/p+SzP6s2z40xmmqqqf7nf/4n46Xf+973ctpkl87QIit56aWX1llnnV69em277bb1aGdjk7JDsuU5BHldmZPcyo+PP/54Dlz9ot588802njSv6P33319llVVSqquvvnpj/thO1KytW7duObfzuvbcc89f//rX9THKSZ4KzRqShfndhGK9/NjOjZzSRx11VJ43VytykjQ/NGLEiLnmmivrbJ45xhO4lusm2dV5IfWPqdwjjzwyLyfJnX+k99xzT2PJ/v37p9VzBWfllVfOtYbmSwOtzo3MueSSS7L38k/4sxv/7W9/O9dHcli3bFG1dH4WzsWIoUOH1rs9p3Tmn3vuuXmu/Iu+6qqrckkiAd9Yydj+qQIAwBf2RQI4JVbfsZlmq9/FVi1jShn4PfHEEzMEmrGjYcOGbbrpppn/05/+9IMPPsjyqamMHTW/lc9AUwIsMzMOnKSpWkbtMrSVPMjCGURNKTVyboxPWktcJagysFaNg4xM5q12Rm4bdZpcychhCnz06NGZTskfeOCBma5a3scnuhLYSdN0yLPPPtt4sSeffHJGUP/5z3/mvxdccEFj/enJgw8++N133810dkjbG3NPi0xkvyUXF1988bEtmX212267LbroosmtTz75JHss+6fO4OyW7JBsSd++fbPbs0wbz7jVVlslhC699NIMRSYFM7yZ19t4NK86W5KJpH5CpWpTWuWtt95qnpNjl1as916C8N///nc9P+dAXmaOZp409f7xxx+nf6o2z40xyqmVA5fqzohuBleTmtlpSdBpp502OydrSDIlqDbbbLPGr6SdsrtGjRqV32p7z4xRTstcWcgBzfBygrmxT9o4UbMZ2bYEeSo0VytyASUzn3jiiawkOyEPpdI7duyYjGz7qTOeXz/dkCFD6mtJDW+88UbVct2n/rGNE7iWoM0WNjr/Wy2SxOnbHMFcsKjnZ7w3JZ9ozytKdianm9t4vM6NM888M7s9v5JUzhh+G0vmWdLJOZMzap0l80J+//vf1w999p8qAAB8SRPsFujZZpsto0Ov/J/VVlutfuufAaXEwBh/pf5Sq0gupjPrhZOaad16fgbNZp555moim2yyyfKkKbF//etfSazmh44++ujEQP6bl5Bhxu985zv1/Iwrju1FJQ8SS9W4aXzvUeLknXfeqfdY21JQCcvURRqmHrxNx9a3QGd/rrDCCpnfxq/PMsssGb6uj1EiJ4XffF93q5f/uRvfahAyByvrzLZVLV/slOnG/ObR3RzWnC1Vm+fGGNUj8DlSyez6x2xAVpJB4DxX/aKSlzk6jV9pnGP5rbzYajzVkZl8rX98+umn64k2TtTmjcx0fWInNXOZJuOZL7XIKfe5G9M4N7KqeiUNGXmu87L+sY0TuGoZGV5ooYVOPfXUxpzsk4xLZ0Q3l0tyOm2xxRb1/Iwq579jO3vH69zI5Zh6Yhz/CWexHMFsf15L853zAAAwYU2wAM7713POOWemJhmUq1reNyexmu+zbUP9JruRZHPPPXfjnfTEc+WVV2YAKiO6Gf568MEH8yo22WST+iOdeVH77bff97///YyhLbvssvXtrFXLaFirQbmGxm3S46JxH2wCKUX04osv1j/WDdksC2y77bZXXHHFHXfcseCCCybzMtCXrd1oo4223377DKsutdRS2efNQ3ZVSzu12vOpr549ezYfpoyzNR7N2OxnN/KzG1PLoHTzR4jrlWcw9rOvLgcxxVhPZ3syXbfx2M6NpGOjgprviR2jrOTxxx9vfkWrrLJK9XnG9qJaqbezvmE7OnXq1HjSanxO1JxFGV/97W9/O99882Vt43WSfNZiiy2WJm98oLeNEzh22WWXgQMHNk6t2iWXXLL55puvtNJKt9xyy+GHH17PrG9wyIk0xicd47kxNo3ozR5rXIMYo6WXXvqoo47KuXTAAQfkv8nydvZdcQAATFImWAD3799/3XXX7dKlS/3jj370o7xNz0QGTvN2v/EJyZ133rmNleQ9/VVXXbX11lsnijLcuvHGG19++eXV5/nyX4KVLbzooovydBkue+aZZ4488sj6O4S6du2aWkssZewuCZHhqXr5FMWvfvWrxEzVUkFj/AznuFi+RSZ+85vfpOIeeOCBen6Gc/Pym78VKfstFxRuu+22jPFus802jZvAO3bs+MYbb9TfopQKanVj7cMPP7zooos2D6kNGDAgRZQhwarl48rZ8imnnLLtjfzsxtRuvvnmjDavvPLKjTk5Cp07d653XQ5ioxtzDuTorLjiivX8ZHmOcjX2cyO7Yokllsi4bqbXWWedtjcv+ZfNyBWB+se8tPrbldqWVq/Pz1YOOuigyy67rPHjyJEjk5Q77bRTprNJKcx6/vieqDlMWdWdd9759ttv//KXvxyXr3Zrw9prr93q7vqxncCrr756KveEE05oXjindH0LeoZ/8+oa8x955JH08L777lsP7GdV9cn5BeRfR/ZMhuK7deuWqzaN+bmgkH81zR8tzjmQkeccvjzXn//858agOgAATAwTLIAz9rjjjjvuvffeGUdKjB122GH1vbh5R5vxqLy7HTVqVOa3/RVNseuuu6YuUgsZ6szb8Yxtfu5Tj9eXYLUtDZCXkFGpFG/V8qnIlEY2O2n66KOPNr6MJ1uVBs7YaToqG9n2+Hb9ZbkXXnhhpk877bRM198MHPfdd9+xxx6btF5zzTXTRY2Bwcy/9tprhw4dmqfu3bt31ZLcGYjOYF2rO1EzlDdixIjs/GuuuSa7Ltvf/GieLjlU7/n6bt6TTjoplyqSwdnyjGNvtdVW1ef57MbU3nrrrVRf8wduk8opn4x2pvQSY42PTGcNGTxPhmWB1PuWW25Zf4p1bOdGxjBT13nG7OH6buc2vP7663munACPPfZYVjJ48OD6/uq29enTZ7311qvvmm6MVFctH/rNfm5eMgPvubKQjenbt2/jCkU1nifq8ccfn5Mqi2XzkujvvPNOPb+Nc2NscsElV5pyPozx0VYncI8ePQYNGtRq+Df23HPP+rV37969cQEicnRyYtx11131sU6uj31D/nOYssHZmGR2Jpr/6HQOSo51DuK5557b+ELv+lcS//Xhri8b5Xe32GKL+oIIAABMbB0ad3XyFUtgZJAzfVV9Y2UsMeWTcG31ddBMPLlikgsu9ecL2rbUUkvlsshqq61W/x2pr0auJmQAf9VVV3344YcrAACYxHSs4IvKcHTzH2TiK9D8p5jbNtdccx188MFfZf0CAMAkTgBD++S+YgAAaMUt0AAAABRhgn0JFgAAAEzK/hPAffv2veeee0466aT6z58AAABA+zP5t7/97SuuuCIBvMcee7z44ovDhw+vAAAAoN3575dg3XfffU8++eRcc81VAQAAQHv06bdAf/zxx5NN5iPBAAAAtE+fFu+LL764wgorTDnllBUAAAC0O58G8KGHHrr44ouPHj26V69eFQAAALQvn94Cvd12240YMWLDDTd84oknKgAAAGhfPg3gDP/ec8896hcAAIB26dMA/ta3vvXRRx9VAAAA0B59GsCTTTbZhx9+WAEAAEB79N8vwercufMCCyzw7LPPVgAAANAe/SeATznllEceeWTkyJGDBw+uAAAAoD3q0KlTpwoAAADau8kqAAAAKIAABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAAC4p/FPAAANMklEQVSAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABKgAASiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKIIABgAAoAgCGAAAgCIIYAAAAIoggAEAACiCAAYAAKAIAhgAAIAiCGAAAACKIIABAAAoggAGAACgCAIYAACAIghgAAAAiiCAAQAAKML/AwAA//8+HPqjAAAABklEQVQDALWU2OiB5OC3AAAAAElFTkSuQmCC" alt="Browser-confirmed XSS on /search — alert(document.domain) fired" width="640">
+      <p class="section-sub">Headless Chromium navigated to the PoC URL and the payload's own
+        alert fired (message: <code>127.0.0.1</code>). Screenshot captured by verify/xss.py, run 2026-12-30.</p>
+      <h4>Impact</h4>
+      <div class="impact-box"><p style="margin:4px 0">JavaScript executes in a victim's browser on
+        the application's origin. Realistic consequences: session theft (this host's cookies lack
+        <code>HttpOnly</code>), credential capture against the portal login, and defacement for the
+        victim. Not demonstrated beyond <code>alert()</code> — by design, no exfiltration was
+        attempted.</p></div>
+      <div class="chain-note">⛓ Chain context (not auto-claimed): the OAuth callback at
+        <code>/oauth/callback</code> reflects the same class <em>and</em> transports
+        <code>access_token</code> in the URL — an XSS there can read the token from its own URL.
+        Both halves verified separately; the combined account-takeover step is left to manual
+        confirmation.</div>
+      <h4>Fix</h4>
+      <div class="fix-box"><p style="margin:4px 0">HTML-encode <code>q</code> on output by context
+        (Laravel Blade <code>{{ e($q) }}</code> — this output path bypassed Blade's automatic
+        escaping; find the raw <code>{!! !!}</code>-style echo). Add a Content-Security-Policy header
+        as a second layer (host ships none): <code>script-src 'self'</code> would have blocked this
+        payload.</p></div>
+      <h4>References</h4>
+      <ul><li>CWE-79 · OWASP XSS Prevention Cheat Sheet (output-encoding rules by context)</li></ul>
+    </div>
+  </div>
+
+  <div class="finding" id="f-ns-005" data-sev="high" data-ver="1">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-005</span>
+      <span class="status-badge high">High</span>
+      <span class="vtype-chip slot-7">Injection</span>
+      <span class="verified-badge">✓ confirmed</span>
+      <span class="title">Reflected XSS — JSON response (no browser execution claimed)</span>
+      <span class="asset">GET /api/v1/search?q=</span>
+    </div>
+    <div class="finding-body">
+      <h4>Summary</h4>
+      <p>The <code>q</code> parameter is echoed verbatim in the JSON response's <code>echo</code>
+        field. Verified by payload reflection (29/30 intact). No browser execution is claimed: a
+        <code>&lt;script&gt;</code> tag inside <code>application/json</code> does not execute on
+        navigation — exploitation requires a consuming page that injects this field into the DOM
+        unescaped. That consumer was not identified in scope.</p>
+      <h4>Vulnerability details</h4>
+      <dl class="meta-grid">
+        <dt>Type</dt><dd>CWE-79 (reflected, JSON sink)</dd>
+        <dt>Endpoint</dt><dd><code>http://127.0.0.1:40000/api/v1/search?q=</code></dd>
+        <dt>Parameter</dt><dd><code>q</code> (GET query) — declared by the app's own OpenAPI schema</dd>
+        <dt>Context</dt><dd>JSON body field — stored verbatim, no escaping on output</dd>
+      </dl>
+      <h4>Steps to reproduce</h4>
+      <div class="poc-block">curl -sk 'http://127.0.0.1:40000/api/v1/search?q=%3Cscript%3Ealert(document.domain)%3C%2Fscript%3E'
+<span class="cmt">→ {"echo": "&lt;script&gt;alert(document.domain)&lt;/script&gt;", ...}   ← payload returned byte-for-byte</span></div>
+      <h4>Impact</h4>
+      <div class="impact-box"><p style="margin:4px 0">Conditional: if any client-side consumer
+        renders the <code>echo</code> field as HTML, this becomes full XSS in that page's origin.
+        Treat as a data-integrity defect at minimum; trace the field's consumers before downgrading
+        severity. No execution demonstrated on this host.</p></div>
+      <h4>Fix</h4>
+      <div class="fix-box"><p style="margin:4px 0">Consumers must <code>textContent</code>-assign,
+        never <code>innerHTML</code>. Enforce <code>Content-Type: application/json</code> +
+        <code>X-Content-Type-Options: nosniff</code> (missing host-wide).</p></div>
+    </div>
+  </div>
+
+  <div class="finding" id="f-ns-001" data-sev="critical" data-ver="0">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-001</span>
+      <span class="status-badge critical">Critical</span>
+      <span class="vtype-chip slot-1">Secret</span>
+      <span class="unverified-badge">unverified · steps below</span>
+      <span class="title">Environment file exposed — full production secrets</span>
+      <span class="asset">GET /.env</span>
+    </div>
+    <div class="finding-body">
+      <h4>Summary</h4>
+      <p>The Laravel environment file is served verbatim: <code>APP_KEY</code>, MySQL/Redis
+        credentials, AWS keys, a Stripe live secret key, SendGrid key, JWT secret, admin break-glass
+        password. Laravel fingerprinted on this host raises this from generic leak to critical:
+        <code>APP_KEY</code> enables session forgery and, on older Laravel chains, RCE-class
+        deserialization.</p>
+      <h4>Vulnerability details</h4>
+      <dl class="meta-grid">
+        <dt>Type</dt><dd>CWE-538: File and Directory Information Exposure</dd>
+        <dt>Endpoint</dt><dd><code>http://127.0.0.1:40000/.env</code> (200, 1,530 bytes) — also <code>/.env.bak</code>, <code>/.env.example</code></dd>
+        <dt>Source</dt><dd>Stage 5 content discovery (ffuf) · framework-conditional grading (Laravel)</dd>
+      </dl>
+      <h4>Steps to reproduce</h4>
+      <div class="poc-block">curl -sk 'http://127.0.0.1:40000/.env' | head -5
+<span class="cmt">APP_KEY=base64:…      DB_PASSWORD=…      AWS_SECRET_ACCESS_KEY=…</span></div>
+      <h4>Impact</h4>
+      <div class="impact-box"><p style="margin:4px 0">Direct credential compromise: database, cloud
+        IAM, payment processor (live-mode Stripe key), mail relay. Every downstream system named in
+        the file should be treated as exposed and rotated.</p></div>
+      <h4>Fix</h4>
+      <div class="fix-box"><p style="margin:4px 0">Deny web access to dotfiles at server level
+        (Apache: <code>&lt;FilesMatch "^\.env"&gt;Require all denied&lt;/FilesMatch&gt;</code>);
+        remove <code>.env.bak</code> from the webroot; rotate every secret in the file — exposure is
+        indefinite until rotated.</p></div>
+    </div>
+  </div>
+
+  <div class="finding" id="f-ns-004" data-sev="high" data-ver="0">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-004</span>
+      <span class="status-badge high">High</span>
+      <span class="vtype-chip slot-1">Secret</span>
+      <span class="unverified-badge">unverified</span>
+      <span class="title">Cloud/payment keys hardcoded in client-side JS</span>
+      <span class="asset">/static/js/legacy/tracking-widget.js</span>
+    </div>
+    <div class="finding-body">
+      <h4>Summary</h4>
+      <p>AWS access key ID, Stripe live secret key, Slack webhook, Google API key and a database
+        connection string embedded in a publicly served JS file. Pattern-matched by jsleak;
+        <strong>not verified live</strong> (trufflehog could not confirm the keys still function) —
+        verify and rotate regardless.</p>
+      <h4>Verify next</h4>
+      <p class="section-sub">Manual: attempt the AWS key per engagement rules; check the Stripe
+        dashboard for the live key. Full values in <code>JS/jsleak.txt</code>.</p>
+    </div>
+  </div>
+
+  <div class="finding" id="f-ns-006" data-sev="medium" data-ver="0">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-006</span>
+      <span class="status-badge medium">Medium</span>
+      <span class="vtype-chip slot-6">Access</span>
+      <span class="unverified-badge">probed anonymously</span>
+      <span class="title">API endpoint returns user data with no authentication</span>
+      <span class="asset">GET /api/v1/users?id=1042</span>
+    </div>
+    <div class="finding-body">
+      <h4>Summary</h4>
+      <p>Stage 6c's anonymous probe got a 200 with real per-user data (emails, API tokens) and zero
+        auth signal. Path is not sensitive-named, so grading keeps this at medium — the data
+        sensitivity is what raises it in practice. 30 of 39 discovered API endpoints answered
+        anonymously; see <a href="#" onclick="showTab('surface'); return false;" style="color:var(--series-1)">Attack surface</a> for the full inventory.</p>
+      <h4>Verify next</h4>
+      <p class="section-sub">Manual: confirm the data is real (not fixture output) and whether any
+        endpoint mutates state anonymously (<code>POST /api/v1/webhooks</code> is the highest-value
+        next check).</p>
+    </div>
+  </div>
+
+  <div class="finding" id="f-ns-007" data-sev="low" data-ver="0">
+    <div class="finding-head" onclick="toggleBody(this)">
+      <span class="fid">NS-007</span>
+      <span class="status-badge low">Low</span>
+      <span class="vtype-chip slot-2">Misconfig</span>
+      <span class="unverified-badge">unverified</span>
+      <span class="title">Server header discloses software versions</span>
+      <span class="asset">127.0.0.1</span>
+    </div>
+    <div class="finding-body">
+      <p><code>Server: Apache/2.4.49 (Unix) OpenSSL/1.0.2k-fips</code> — version-banner disclosure.
+        Trivial; fix with <code>ServerTokens Prod</code>. Matters mainly because both components have
+        known CVEs (see outdated-software findings).</p>
+    </div>
+  </div>
+
+  <p class="section-sub">… 58 more findings render here in the generated report, same card shape,
+    expand-on-click, ordered by the Stage 10 ranking …</p>
+</section>
+
+<!-- ==================================================== ATTACK SURFACE TAB -->
+<section id="page-surface" class="page">
+  <h2 class="section-title">Attack surface map</h2>
+  <p class="section-sub">What the app looks like from outside, per Stage 6c's passive + anonymous
+    probing. ☑ observed-good · ☒ observed-bad · ? no passive signal — check manually.</p>
+
+  <div class="checklist">
+    <h3>Authentication &amp; session</h3>
+    <ul>
+      <li class="bad">OAuth/SSO providers advertised: none on public pages; an OAuth flow exists at <code>/oauth/authorize</code> → <code>/oauth/callback</code> (unvalidated redirect_uri — see findings)</li>
+      <li class="bad">Session cookies: <code>laravel_session</code> (PHP-serialized), <code>northstar_sso</code> (JWT-shaped, unsigned <code>alg:none</code>) — all missing <code>Secure</code>/<code>HttpOnly</code>/<code>SameSite</code></li>
+      <li class="unknown">MFA: no passive signal — check manually at login</li>
+      <li class="bad">CSRF tokens: none observed on any form (portal logins, contact, quote)</li>
+    </ul>
+  </div>
+
+  <div class="checklist">
+    <h3>API endpoints <span class="note">— 39 discovered; auth verdicts from one anonymous GET each</span></h3>
+    <table>
+      <thead><tr><th>Auth?</th><th>Method</th><th>Endpoint</th><th>Params</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><span class="status-badge medium">no</span></td><td>GET</td><td><code>/api/v1/users?id=1042</code></td><td>id</td><td>real data anonymously — NS-006</td></tr>
+        <tr><td><span class="status-badge medium">no</span></td><td>GET</td><td><code>/api/v1/export?report=users</code></td><td>report</td><td>CSV incl. plaintext passwords — verify next, high priority</td></tr>
+        <tr><td><span class="status-badge low">yes</span></td><td>GET</td><td><code>/api/v1/account</code></td><td>—</td><td>401 — correct behavior</td></tr>
+        <tr><td><span class="status-badge info">not tested</span></td><td>POST</td><td><code>/api/v1/webhooks</code></td><td>url</td><td>POST never probed anonymously by design</td></tr>
+        <tr><td><span class="status-badge info">unclear</span></td><td>GET</td><td><code>/graphql</code></td><td>—</td><td>introspection check queued (manual queue)</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:6px">34 more rows in the generated report · totals: 30 no · 1 yes · 4 not tested · 4 unclear</p>
+  </div>
+
+  <div class="checklist">
+    <h3>Client-side</h3>
+    <ul>
+      <li class="bad">CSP: absent host-wide (every XSS finding has no browser-layer backstop)</li>
+      <li class="bad">JS frameworks: jQuery 1.12.4 · Bootstrap 3.3.7 · Moment 2.24 — all end-of-life, known CVEs (separate findings)</li>
+      <li class="good">postMessage handlers: none flagged in live JS</li>
+      <li class="good">localStorage/sessionStorage token usage: none flagged</li>
+      <li class="bad">Source map recoverable on <code>/static/js/app.js</code> — original sources incl. config/keys.js recovered (see findings)</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ====================================================== MANUAL QUEUE TAB -->
+<section id="page-queue" class="page">
+  <h2 class="section-title">Manual queue</h2>
+  <p class="section-sub">gf-pattern candidates and unverified probes, prioritized. These are
+    <strong>leads, not findings</strong> — absolute rule 5: never auto-exploited, never graded.
+    Work top to bottom.</p>
+  <div class="panel">
+    <table>
+      <thead><tr><th>Priority</th><th>Class</th><th>Candidates</th><th>Where</th><th>Suggested action</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>SQLi</td><td>35</td><td><code>Loot/vuln_candidates/sqli.txt</code></td>
+          <td>run <code>verify/sqli.py</code> (3-tier confirmation) — <code>/news/article?id=</code> is error-based per testbed</td></tr>
+        <tr><td>2</td><td>SSRF</td><td>16</td><td><code>Loot/vuln_candidates/ssrf.txt</code></td>
+          <td>fetch/webhooks params are the live ones; verify/ssrf.py is a placeholder — manual first</td></tr>
+        <tr><td>3</td><td>LFI</td><td>31</td><td><code>Loot/vuln_candidates/lfi.txt</code></td>
+          <td>alias params (name/file/page/…) on <code>/api/v1/files</code>, <code>/download</code>, <code>/view</code></td></tr>
+        <tr><td>4</td><td>SSTI</td><td>35</td><td><code>Loot/vuln_candidates/ssti.txt</code></td>
+          <td><code>/marketing/preview?template=</code> evaluates <code>{{7*7}}</code> → 49 (Jinja2) — engine playbook in Evidence</td></tr>
+        <tr><td>5</td><td>GraphQL</td><td>1</td><td><code>/graphql</code></td>
+          <td>introspection + unauthenticated users/shipments queries</td></tr>
+      </tbody>
+    </table>
+    <p class="section-sub">Plus the per-stack manual test plan: <code>Loot/manual_test_plan.txt</code>
+      (Laravel-prioritized: IDOR first, then missing per-route authorization, then XSS/LFI
+      foot-guns). 8 more candidate classes in the generated report.</p>
+  </div>
+</section>
+
+<!-- ======================================================== EVIDENCE TAB -->
+<section id="page-evidence" class="page">
+  <h2 class="section-title">Evidence</h2>
+  <p class="section-sub">Raw per-stage output supporting everything above — one named file per tool
+    that ran (Rule 1: no file = tool didn't run). Completeness caveats live here too.</p>
+
+  <details class="ev" open>
+    <summary><span class="lbl">Completeness — skipped / partial tools</span><span class="cnt">4 skipped · 4 partial · why each</span></summary>
+    <div class="body">
+      <table>
+        <thead><tr><th>Tool</th><th>State</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td>wpscan / nikto / socialhunter</td><td><span class="status-badge info">skipped</span></td><td>Stage 9 resolver only tried 80/443 — app is on :40000. Known gap, fix queued.</td></tr>
+          <tr><td>subscraper / naabu / gau</td><td><span class="status-badge medium">partial</span></td><td>timeout after 180s — results may be incomplete</td></tr>
+          <tr><td>github-subdomains</td><td><span class="status-badge info">skipped</span></td><td>opt-in — no GitHub token provided</td></tr>
+          <tr><td>arjun</td><td><span class="status-badge medium">partial</span></td><td>4 runs incomplete — known arjun 2.2.7 upstream bug on 400-class targets (URL fine, arjun isn't)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+
+  <details class="ev">
+    <summary><span class="lbl">Scope gate</span><span class="cnt">1 in-scope · 0 excluded · never expanded</span></summary>
+    <div class="body">
+      <table>
+        <thead><tr><th>Host</th><th>Status</th><th>Reason</th></tr></thead>
+        <tbody><tr><td><code>127.0.0.1</code></td><td><span class="status-badge low">In-scope</span></td><td>exact match on scope.txt</td></tr></tbody>
+      </table>
+    </div>
+  </details>
+
+  <details class="ev">
+    <summary><span class="lbl">Content discovery (ffuf)</span><span class="cnt">97 live paths — highlights: /.env, /.git/HEAD, /actuator/*, /backup/</span></summary>
+    <div class="body"><p class="empty">full <code>dirbrute/ffuf_127.0.0.1.txt</code> — 97 lines, rendered in full in the generated report</p></div>
+  </details>
+
+  <details class="ev">
+    <summary><span class="lbl">Service &amp; vulnerability checks</span><span class="cnt">5 ran · 4 skipped · native probes (git-exposure/deser/clickjack): no findings</span></summary>
+    <div class="body"><p class="empty">ssh-audit, ike-scan, subzy, nuclei rendered here per-tool</p></div>
+  </details>
+
+  <details class="ev">
+    <summary><span class="lbl">Screenshots</span><span class="cnt">1 capture (nmap service :40000)</span></summary>
+    <div class="body"><p class="empty">thumbnail grid, click-to-fullsize in the generated report</p></div>
+  </details>
+
+  <div class="panel" style="margin-top:14px">
+    <h2>Methodology</h2>
+    <p class="section-sub" style="margin-top:0">13 recon stages (UNDERTOW pipeline v0.1.0, run
+      2026-12-30 02:00), grading by Stage 10, active verification by explicitly-invoked verify/
+      tools — payloads sent only at in-scope hosts, read-only (no data exfiltration, no writes, no
+      destructive commands). All times local to the machine that ran the pipeline.</p>
+  </div>
+</section>
+
+<div class="footer-note">UNDERTOW v0.1.0 · report v3 design mock (combined layout) · generated from
+  the real Northstar_20261230 engagement (64 findings, 15 confirmed) · findings ranked per Stage 10 ·
+  unverified items are leads, not confirmed vulnerabilities</div>
+
+</main>
+
+<script>
+// ---------- tab shell (v2 pattern) ----------
+function showTab(page) {
+  document.querySelectorAll("nav.tabs button").forEach(b =>
+    b.classList.toggle("active", b.dataset.page === page));
+  document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
+  document.getElementById("page-" + page).classList.add("active");
+  window.scrollTo({top: 0});
+}
+document.querySelectorAll("nav.tabs button").forEach(btn =>
+  btn.addEventListener("click", () => showTab(btn.dataset.page)));
+
+// ---------- finding expand/collapse ----------
+function toggleBody(head) {
+  const body = head.nextElementSibling;
+  body.style.display = body.style.display === "block" ? "none" : "block";
+}
+
+// ---------- cross-tab jump: reset filters, switch, expand, scroll, flash ----------
+function resetFilters() {
+  document.querySelectorAll(".filters .chip").forEach(c => {
+    if (!c.dataset.ver) c.classList.toggle("active", c.dataset.sev === "all");
+    else c.classList.remove("active");
+  });
+  document.querySelectorAll(".finding").forEach(f => f.classList.remove("hidden"));
+}
+function jumpToFinding(fid) {
+  resetFilters();
+  showTab("findings");
+  const card = document.getElementById("f-" + fid);
+  if (!card) return;
+  card.querySelector(".finding-body").style.display = "block";
+  card.scrollIntoView({behavior: "smooth", block: "start"});
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 2200);
+}
+
+// ---------- filters ----------
+document.querySelectorAll(".filters .chip").forEach(c => c.addEventListener("click", () => {
+  const wasActive = c.classList.contains("active");
+  if (c.dataset.ver) {
+    c.classList.toggle("active", !wasActive);
+  } else {
+    document.querySelectorAll(".filters .chip").forEach(x => { if (!x.dataset.ver) x.classList.remove("active"); });
+    c.classList.add("active");
+  }
+  const sev = document.querySelector(".filters .chip.active:not(.ver-chip)")?.dataset.sev || "all";
+  const verOnly = document.querySelector(".filters .ver-chip.active") !== null;
+  document.querySelectorAll(".finding").forEach(f => {
+    const sevOk = sev === "all" || f.dataset.sev === sev;
+    const verOk = !verOnly || f.dataset.ver === "1";
+    f.classList.toggle("hidden", !(sevOk && verOk));
+  });
+}));
+</script>
+</body>
+</html>
