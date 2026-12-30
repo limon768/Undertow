@@ -937,59 +937,103 @@ client target.
   design. The Active Verification tab in `report.html` was then re-rendered
   via a direct `render_report_v2()` call (not `--scan`, which would re-run
   Stage 9's active checks).
-- Not yet built: the rest of the `vuln_candidates/`
-  classes (lfi, ssrf, redirect, idor, rce, ssti, debug_logic), POST-finding
-  browser confirmation (current `browser_verify()` is GET-only — a POST PoC
-  can't be replayed by a plain page navigation), and no grading.py
-  integration yet (the JSON output is shaped for that, but a human still
-  reviews `verify/`'s own output before anything becomes a reported
-  finding).
+- **Placeholder scripts for the remaining classes (added 2026-12-30)**:
+  `verify/{lfi,ssrf,redirect,idor,rce,ssti,debug_logic,graphapi}.py` all
+  exist with the same invocation shape (`python3 verify/<class>.py
+  <engagement_folder>`), the authorization banner, scope-gated candidate
+  enumeration via `common.load_candidates`, and per-class
+  `Loot/<class>_verification.txt/.json` outputs recording every candidate
+  with verdict `"not_implemented"` — they send NO payloads yet. Each
+  docstring sketches that class's planned confirmation discipline (lfi:
+  alias-aware traversal with control requests + known-file signatures; ssrf:
+  in-scope-loopback fetches with canned-content confirmation; redirect:
+  parsed marker-Location only, DOM → manual; idor: unauthenticated
+  object-swap with distinct-content confirmation, authenticated IDOR as a
+  manual two-account checklist since the tool holds no credentials; rce:
+  delay-canary + marker-echo, strictly non-destructive; ssti: knowledge.py
+  engine-matrix canaries confirmed on the evaluated result; graphapi:
+  introspection + anonymous per-type queries, DoS-shaped depth/batching
+  deliberately excluded). graphapi.py has no gf pattern (its candidates
+  come from the arjun/params pools, filtered to GraphQL-looking URLs) —
+  live-tested: it correctly picked up exactly the testbed's `/graphql`.
+  All eight were run against the live Northstar engagement to prove the
+  per-class candidate pools enumerate correctly (LFI 104, SSRF/redirect/
+  idor/rce/debug_logic 103 each, SSTI 104, graphapi 1).
+- Still to build: the actual verification logic inside those placeholders,
+  POST-finding browser confirmation (current `browser_verify()` is
+  GET-only — a POST PoC can't be replayed by a plain page navigation), and
+  no grading.py integration yet (the JSON output is shaped for that, but a
+  human still reviews `verify/`'s own output before anything becomes a
+  reported finding).
 
-## dashboard.py — local web control surface (added 2026-12-30)
+## dashboard.py — project-based engagement console (reworked for professional use 2026-12-30)
 
-`python3 dashboard.py [target] [-C "Client Name"] [--port 8000] [--bind ADDR]` —
-stdlib-only (http.server + subprocess + json, zero new deps), same design language
-as the report. It wraps the *exact same* `undertow.py` invocation the CLI would
-run (no separate code path — the form builds an argv, pasted scope boxes are
-written to `.dashboard/uploads/<runid>/` and passed as absolute `-S`/`-WS`/`-OS`
-paths, `additional_args` goes through `shlex.split` so it's argv-safe) plus the
-`verify/` scripts. Three tabs:
+`python3 dashboard.py [--port 8000] [--bind 127.0.0.1]` — stdlib-only, same
+design language as the report. A thin control surface over the exact same
+`undertow.py` argv the CLI runs (no separate code path) plus the `verify/`
+tools. Organized the way a pentest company works, not as a dev harness:
 
-- **Run** — target + program/client + scope boxes (paste, not upload) + notes
-  (appended to the engagement's `Note.txt` after the run) + the common option
-  flags, Start/Stop (Stop kills the whole process group — the pipeline spawns
-  many tools), and a live log pane (1s polling of `/api/log?after=N`; lines
-  colored by `[OK]`/`[SKIP]`/`[PARTIAL]`/`[FAIL]`/`[CRITICAL]`/`[CONFIRMED]`).
-  Form validation mirrors the CLI's: target + at least one scope source
-  required, or the API 400s with the reason.
-- **Findings** — every engagement folder on disk (markers: `run_status.json`,
-  `subdomain/`, `attack_vectors.json`), auto-selecting the active run: graded
-  attack-vector table with severity badges + vtype chips, XSS/SQLi verification
-  results (confirmed rows with PoC curl blocks and browser-confirmed badges)
-  when `verify/` has been run, and the recon artifacts: alive hosts,
-  fingerprints, outdated JS libraries, gf candidate-class counts, API endpoints
-  with their Stage-6c anonymous-auth verdicts, jsleak secret count, screenshots,
-  and the skipped/partial/failed tool list. One-click "Open full report"
-  (serves the self-contained `report.html`) and one-click `verify/xss.py` /
-  `verify/sqli.py` launchers (with an authorization confirm dialog — same
-  warning the CLI scripts print).
-- **Settings** — API-key manager for `.undertow.config`: shows which of
-  `KNOWN_KEYS` are configured (masked values) and writes missing ones into the
-  file so CLI runs pick them up too; plus persisted run defaults (timeout,
-  extra ports, client name) that pre-fill the Run form
-  (`.dashboard/settings.json`).
+- **Projects, not folder lists.** A project = an engagement (client/program
+  name, target, authorized scope boxes, notes, lifecycle status
+  planning/active/reporting/closed). The CLI already names every run folder
+  `{client}_{YYYYMMDD}` and archives same-day re-runs into `previous/` —
+  the console maps that existing structure onto projects: matching folders
+  are the project's runs, `previous/` snapshots are archived runs (own
+  findings count + report link). **The project's client name is the lineage
+  key** — it must equal the `-C` name runs were created with, or nothing
+  groups (discovered the honest way: creating "Northstar Freight" grouped
+  nothing because the runs were made with `-C Northstar`). Folders matching
+  no project are "standalone engagements", viewable as-is and adoptable
+  into a project in one click (pre-filled from the folder-name prefix).
+- **Runs launch from projects**: scope/target come from the project's stored
+  authorization, options from a modal; output streams into a persistent log
+  drawer (per-line `[OK]`/`[SKIP]`/`[PARTIAL]`/`[FAIL]`/`[CRITICAL]`/
+  `[CONFIRMED]` coloring, 1s poll), Stop kills the whole process group,
+  the project page auto-refreshes with the run's findings when it exits,
+  and the run's notes land in the engagement's `Note.txt`.
+- **Findings per project**: graded attack vectors with severity/vtype
+  filters + search, XSS/SQLi verification results (PoC curl blocks,
+  browser-confirmed badges), alive hosts, fingerprints, outdated JS libs,
+  gf candidate-class counts, API endpoints with Stage-6c anonymous-auth
+  verdicts, jsleak secret counts, screenshots, skipped/partial/failed tools,
+  and one-click opening of the self-contained `report.html` (per-run, incl.
+  archived snapshots).
+- **Access control + audit (the professional push requirement)**: first
+  launch sets an access code (salted SHA-256, never stored plaintext);
+  login takes an operator name + the code and issues an HMAC-signed
+  HttpOnly SameSite=Strict session cookie (12h). Every login success/
+  failure, run start/stop, verify start, project create/edit/delete,
+  config change and code change appends to `.dashboard/audit.log` —
+  operator, action, timestamp; secret values are never logged. All API and
+  file routes require the session; file serving is traversal-guarded to
+  inside engagement folders. A Settings option rotates the access code
+  (requires the current code; existing sessions stay valid).
+- **Settings**: API-key manager for `.undertow.config` (KNOWN_KEYS shown
+  masked, missing ones writable, picked up by CLI runs too) + console
+  defaults. Project delete removes only the index entry — engagement run
+  folders are data, never deleted by the console; they return to the
+  standalone list.
+- **One process at a time** (pipeline or verify, never both) — the CLI
+  archives an earlier run's results on re-run, so concurrent runs against
+  one engagement would corrupt each other. Default bind is **127.0.0.1**
+  (professional default; use `--bind 0.0.0.0` deliberately for the
+  headless-Kali-browsed-elsewhere setup, which prints a warning).
+- `.dashboard/` (access-code hash, audit log, project index, pasted scope
+  uploads, streamed logs) is gitignored — engagement data, never committed.
 
-One process at a time (a pipeline run or a verify run, never both) — the CLI
-moves an earlier run's results into `previous/<ts>/` on re-run, so concurrent
-runs against the same engagement would corrupt each other. **Security model: no
-authentication by design** — it launches real scans, so bind it to the
-engagement network only (`--bind 127.0.0.1` when browsing from the same box);
-default bind is 0.0.0.0 with a printed warning because the normal setup is a
-headless Kali box browsed from elsewhere. File serving
-(`/files/<engagement>/<path>`) is traversal-guarded to inside the engagement
-folder. Validated against the live Northstar engagement data on the Kali box
-(all APIs + report serving + screenshots); a dashboard-launched full pipeline
-run is the same subprocess path exercised twice this session via the CLI.
+Validated end-to-end on the live Kali box: setup → login (wrong-code 403,
+audit-logged) → project create (validation: no-scope refused) → grouping
+picks up Northstar_20261230 with all 4 archived snapshots → card stats
+(1 run, 64 findings, 15 XSS confirmed) → report/file serving → verify
+launcher guard → change-code rotation → re-login → project delete (folder
+kept, returns to standalone). Two real bugs found and fixed during that
+validation, both classic single-write slips: `projects_overview`'s regex
+was missing its closing brace (`_\d{8` — never matched anything, so every
+project showed 0 runs; `project_runs` had it right, which is why detail
+pages worked while cards didn't) and `_run_info` built snapshot paths as
+`folder/<ts>` instead of `folder/previous/<ts>` (crashed the detail API on
+any project with archived runs — found by the API test, traceback in the
+server log).
 
 ## Next session
 

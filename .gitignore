@@ -15,3 +15,7 @@ __pycache__/
 # Add specific engagement folder names here if one ever gets created inside
 # the repo by accident instead of its own location.
 install.log
+
+# The console's own state: access-code hash, audit log, project index,
+# pasted scope uploads and streamed logs. Engagement data - never commit.
+.dashboard/
