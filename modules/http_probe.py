@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import knowledge, runner
 from .runner import StageResult, ToolResult
+from .scope import Scope, get_in_scope
 
 # Expanded web port list: standard 80/443 plus the common alt-http(s)/admin
 # ports actually seen fronting client web apps.
@@ -60,7 +61,7 @@ def _whatweb_evidence(entry: dict) -> str:
 
 
 def _format_alive_line(host: str, status: str, title: str, ip: str) -> str:
-    return f"{host} [{status}] [{title}] [{ip}]"
+    return f"{host} [{status}] [{' '.join(str(title).split())}] [{ip}]"
 
 
 def _native_profile_pass(host_url: dict[str, str], stage: StageResult) -> dict[str, list[str]]:
@@ -74,7 +75,7 @@ def _native_profile_pass(host_url: dict[str, str], stage: StageResult) -> dict[s
     session = runner.http_session()
     for host, url in host_url.items():
         try:
-            resp = session.get(url, timeout=8, allow_redirects=True)
+            resp = get_in_scope(session.get, url, list(host_url), timeout=8)
         except Exception:
             continue
         evidence_parts = [url]
@@ -108,7 +109,7 @@ def _run_whatweb(host_urls: dict[str, str], outdir: Path, timeout: int, engageme
     targets_file.write_text("\n".join(host_urls.values()) + "\n", encoding="utf-8")
     try:
         proc = subprocess.run(
-            ["whatweb", "-a", "1", "-q", "--no-errors",
+            ["whatweb", "-a", "1", "-q", "--no-errors", "--follow-redirect=never",
              "--log-json", str(json_tmp), "-i", str(targets_file)],
             capture_output=True,
             text=True,
@@ -193,6 +194,9 @@ def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 3
     hosts = runner.read_lines(all_domain_file)
 
     if not hosts:
+        # scope.txt may hold only IPs with no names; Stage 3 still needs to run
+        runner.write_lines(alive_file, [])
+        stage.outputs["alive_domain"] = alive_file
         stage.add(ToolResult(tool="httpx", ran=False, error="all_domain.txt is empty, nothing to probe"))
         return stage
 
@@ -200,10 +204,20 @@ def run_stage2(all_domain_file: Path, engagement_root: Path, *, timeout: int = 3
         stage.add(ToolResult(tool="httpx", ran=False, error="not installed"))
         return stage
 
+    # Explicit exclusions are applied before any traffic is sent. Stage 3 adds
+    # these to the OUT_OF_SCOPE audit file.
+    hosts, excluded = Scope.from_engagement(engagement_root).split_excluded(hosts)
+    excluded_file = outdir / "excluded_pre_probe.txt"
+    runner.write_lines(excluded_file, [f"{h} -> {ip}  (matched out-of-scope.txt exclusion)" for h, ip in excluded])
+    stage.add(ToolResult(tool="scope-exclusions", ran=True, outfile=excluded_file, lines=len(excluded)))
+    if not hosts:
+        stage.add(ToolResult(tool="httpx", ran=False, error="every host matched out-of-scope.txt"))
+        return stage
+
     try:
         proc = subprocess.run(
             [
-                "httpx", "-p", EXPANDED_WEB_PORTS, "-title", "-sc", "-ip",
+                runner.httpx_bin(), "-p", EXPANDED_WEB_PORTS, "-title", "-sc", "-ip",
                 "-tech-detect", "-web-server", "-json", "-silent",
                 "-timeout", "5", "-retries", "0", "-threads", "100",
             ],

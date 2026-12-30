@@ -29,6 +29,7 @@ import requests
 
 from . import runner
 from .runner import StageResult, ToolResult
+from .scope import Scope
 from .toolcheck import SUBSCRAPER_PY, VENV_PYTHON, subscraper_available
 
 HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)+$")
@@ -307,6 +308,9 @@ def run_stage1(
 
     # 1A + 1B merged
     all_domain = runner.merge_dedupe([all_passive, all_active], outdir / "all_domain.txt")
+    # Names the client put in scope are probed even when no source reports them.
+    seeds = Scope.from_engagement(engagement_root).web_suffixes
+    runner.write_lines(all_domain, sorted(set(runner.read_lines(all_domain)) | set(seeds)))
     stage.outputs["all_domain"] = all_domain
 
     return stage

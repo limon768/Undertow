@@ -30,6 +30,7 @@ mechanism, not generic advice.
 from __future__ import annotations
 
 import re
+from datetime import date
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -64,6 +65,60 @@ BUG_CLASS_VTYPES = {
     "csrf": "misconfig", "param": "misconfig", "ssrf": "misconfig",
     "idor": "access", "authz": "access", "client": "misconfig",
 }
+
+
+# ------------------------------------------- Stage 6: JS secret patterns
+
+# (name, severity, regex) fed to jsleak -t. jsleak compiles these with Go's RE2
+# (no lookarounds or backreferences) and panics on a bad one. No "]" in names.
+JS_SECRET_PATTERNS: list[tuple[str, str, str]] = [
+    ("AWS access key ID", "high", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("Google OAuth client secret", "high", r"GOCSPX-[0-9A-Za-z_\-]{28}"),
+    # Often public by design; what matters is whether the key is restricted.
+    ("Google API key", "low", r"AIza[0-9A-Za-z_\-]{35}"),
+    ("GitHub token", "high", r"\b(?:gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{82})"),
+    ("GitLab token", "high", r"\bglpat-[0-9A-Za-z_\-]{20}"),
+    ("Slack token", "high", r"\bxox[baprs]-[0-9A-Za-z\-]{10,}"),
+    ("Slack webhook", "high", r"https://hooks\.slack\.com/services/T[0-9A-Z]+/B[0-9A-Z]+/[0-9A-Za-z]+"),
+    ("Stripe live secret key", "high", r"\b[sr]k_live_[0-9A-Za-z]{20,}"),
+    ("SendGrid API key", "high", r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}"),
+    ("Twilio API key SID", "medium", r"\bSK[0-9a-f]{32}\b"),
+    ("Mailgun API key", "medium", r"\bkey-[0-9a-f]{32}\b"),
+    ("npm token", "high", r"\bnpm_[0-9A-Za-z]{36}\b"),
+    ("Private key", "high", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"),
+    ("Azure storage account key", "high", r"AccountKey=[0-9A-Za-z+/]{86}=="),
+    ("Database connection string", "high", r"(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://[^\s\"'<>:@/]+:[^\s\"'<>@/]+@[^\s\"'<>]+"),
+    ("JSON Web Token", "low", r"\beyJ[0-9A-Za-z_\-]{10,}\.eyJ[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}"),
+    ("Hardcoded credential assignment", "medium",
+     r"(?i)(?:api_?key|client_?secret|secret_?key|access_?token|auth_?token|passw(?:or)?d)[\"']?\s*[:=]\s*[\"'][^\"'\s]{8,}[\"']"),
+]
+
+
+# ------------------------------------------ Stage 10: unsupported software
+
+# name -> (version regex, predicate on (major, minor) that is True once support
+# has ended). Regexes cover httpx tech ("IIS:7.5"), Server headers
+# ("Microsoft-IIS/7.5") and nmap "product/version" strings.
+PHP_END_OF_SUPPORT = {(8, 2): date(2026, 12, 31), (8, 3): date(2027, 12, 31)}
+
+UNSUPPORTED_SOFTWARE = {
+    "Microsoft IIS": (r"(?:\bIIS[:/]|Microsoft-IIS/|Microsoft IIS httpd/)(\d+)\.(\d+)", lambda v: v < (10, 0)),
+    "Apache HTTP Server": (r"(?:Apache/|Apache HTTP Server:|Apache httpd/)(\d+)\.(\d+)", lambda v: v < (2, 4)),
+    "PHP": (r"\bPHP[:/](\d+)\.(\d+)", lambda v: v < (8, 2) or (v in PHP_END_OF_SUPPORT and date.today() > PHP_END_OF_SUPPORT[v])),
+    # "Tomcat/Coyote JSP engine/1.1" is the connector version, so it must not match.
+    "Apache Tomcat": (r"\bTomcat[:/](\d+)\.(\d+)", lambda v: v < (9, 0) or v == (10, 0)),
+}
+
+
+def unsupported_software(text: str) -> list[tuple[str, str]]:
+    """[(name, "major.minor"), ...] for every end-of-support version in text."""
+    out = []
+    for name, (pattern, ended) in UNSUPPORTED_SOFTWARE.items():
+        for major, minor in re.findall(pattern, text, re.IGNORECASE):
+            hit = (name, f"{major}.{minor}")
+            if ended((int(major), int(minor))) and hit not in out:
+                out.append(hit)
+    return out
 
 
 # ---------------------------------------- Stage 10: dangerous-path manifest
@@ -162,6 +217,11 @@ DANGEROUS_PATHS: list[tuple[str, str, str, str, str, dict[str, tuple[str, str, s
     (
         r"^/configuration\.php$|^/sites/default/settings\.php$", "high", "secret", "CMS config file exposed",
         "Joomla configuration.php / Drupal settings.php carry DB credentials.",
+        {},
+    ),
+    (
+        r"^/(?:phpinfos?|php_info)(?:\.php)?$", "medium", "misconfig", "PHPInfo page exposed",
+        "phpinfo() discloses PHP version, loaded modules, filesystem paths and environment variables.",
         {},
     ),
     (
@@ -660,3 +720,19 @@ def priority_classes(profile: FrameworkProfile) -> list[tuple[str, Level, str]]:
     entries = [(cls, lvl, why) for cls, (lvl, why) in profile.susceptibility.items() if lvl in order]
     entries.sort(key=lambda e: (order[e[1]], BUG_CLASSES.index(e[0])))
     return entries
+
+# Front-end libraries served by the target. (label, URL pattern, banner pattern
+# capturing the version, first version that is not flagged or None when every
+# release is unsupported, rationale)
+JS_LIBRARIES: tuple[tuple[str, str, str, tuple[int, ...] | None, str], ...] = (
+    ("AngularJS", r"angular(?!-?material)", r"(?:@license AngularJS\s*\*?\s*v|AngularJS v)(\d+\.\d+\.\d+)", None,
+     "AngularJS 1.x reached end of support in January 2022 and receives no security fixes."),
+    ("jQuery", r"jquery(?![-.]?(ui|mobile|validat|migrate))", r"jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)", (3, 5, 0),
+     "jQuery before 3.5.0 has cross-site scripting flaws (CVE-2020-11022, CVE-2020-11023)."),
+    ("Bootstrap", r"bootstrap", r"Bootstrap v(\d+\.\d+\.\d+)", (3, 4, 1),
+     "Bootstrap before 3.4.1 has cross-site scripting flaws (CVE-2019-8331)."),
+    ("Lodash", r"lodash", r"(?:lodash[^\n]{0,40}?|VERSION = ['\"])(\d+\.\d+\.\d+)", (4, 17, 21),
+     "Lodash before 4.17.21 has command injection through templates (CVE-2021-23337)."),
+    ("Moment.js", r"moment", r"(?://! version : |moment\.version = ['\"])(\d+\.\d+\.\d+)", (2, 29, 4),
+     "Moment.js before 2.29.4 has a denial-of-service flaw (CVE-2022-31129)."),
+)

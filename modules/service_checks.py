@@ -42,6 +42,7 @@ import requests
 
 from . import knowledge, runner
 from .runner import StageResult, ToolResult
+from .scope import get_in_scope
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -56,7 +57,7 @@ def _resolve_base_url(host: str, timeout: int) -> str | None:
     """
     for scheme in ("https", "http"):
         try:
-            resp = requests.head(f"{scheme}://{host}/", timeout=min(timeout, 10), allow_redirects=True)
+            resp = requests.head(f"{scheme}://{host}/", timeout=min(timeout, 10), allow_redirects=False)
             if resp.status_code < 500:
                 return f"{scheme}://{host}"
         except requests.RequestException:
@@ -116,11 +117,21 @@ def _run_wpscan(hosts: list[str], outdir: Path, timeout: int, engagement_root: P
             continue
 
         runner.save_raw(engagement_root, f"{host}.txt", proc.stdout, proc.stderr)
-        output = proc.stdout
-        if "WordPress version" not in output and "is running WordPress" not in output.lower():
-            continue  # not a WordPress site — no file, per the spec's "(if WordPress detected)"
+        output = ANSI_RE.sub("", proc.stdout)
+        if "WordPress version" not in output:
+            if "does not seem to be running WordPress" in output:
+                continue  # not a WordPress site — no file, per the spec's "(if WordPress detected)"
+            # Anything else is an aborted scan (missing database, block,
+            # redirect, bad option) and must not read as clean.
+            tail = [ln.strip() for ln in (output + "\n" + ANSI_RE.sub("", proc.stderr)).splitlines() if ln.strip()]
+            reason = next((ln for ln in tail if "Scan Aborted" in ln), tail[-1] if tail else "no output")
+            results.append(ToolResult(tool="wpscan", ran=True, returncode=proc.returncode,
+                                      error=f"{host}: scan did not complete — {reason[:160]} (see RAW/raw_{host}.txt)"))
+            continue
 
-        findings = [ln.strip() for ln in output.splitlines() if ln.strip().startswith("[+]")]
+        # Keep the whole report: vulnerabilities sit on "| [!] Title:" lines
+        # under each item, and section headers on "[i]" lines.
+        findings = [ln.rstrip() for ln in output.splitlines() if ln.strip()]
         outfile = outdir / f"{host}.txt"
         runner.write_lines(outfile, findings)
         results.append(ToolResult(tool="wpscan", ran=True, returncode=proc.returncode, outfile=outfile, lines=len(findings), detail=host))
@@ -148,46 +159,79 @@ def _run_sslscan(ip: str, timeout: int, engagement_root: Path) -> tuple[str, str
     return tls10, tls11
 
 
-def _run_ssl_checks(tls_hosts: list[str], outdir: Path, timeout: int, engagement_root: Path) -> list[ToolResult]:
+def _tls_targets(tls_ips: list[str], inscope_ip_file: Path) -> list[str]:
+    """In-scope names on each TLS address, so SNI reaches the right site; the
+    bare address when no name points at it."""
+    names: dict[str, list[str]] = {}
+    for line in runner.read_lines(inscope_ip_file):
+        host, sep, ip = line.partition(" -> ")
+        if sep and host != ip:
+            names.setdefault(ip, []).append(host)
+    return sorted({t for ip in tls_ips for t in names.get(ip, [ip])})
+
+
+def _ssl_result(tool: str, outfile: Path, total: int, incomplete: list[str]) -> ToolResult:
+    if not incomplete:
+        return ToolResult(tool=tool, ran=True, returncode=0, outfile=outfile, lines=total)
+    reason = f"{len(incomplete)} of {total} target(s) not completed: {', '.join(incomplete[:5])}"
+    # no outfile when nothing completed -> [FAIL] rather than [PARTIAL]
+    return ToolResult(tool=tool, ran=True, outfile=outfile if len(incomplete) < total else None,
+                      lines=total - len(incomplete), error=reason)
+
+
+def _run_ssl_checks(targets: list[str], outdir: Path, timeout: int, engagement_root: Path) -> list[ToolResult]:
     results = []
 
-    if not tls_hosts:
+    if not targets:
         return [ToolResult(tool="sslscan", ran=False, error="no in-scope hosts with 443/8443 open")]
 
     if runner.have("sslscan"):
         rows = ["# IP/FQDN                          TLS1.0   TLS1.1"]
-        for ip in tls_hosts:
-            tls10, tls11 = _run_sslscan(ip, timeout, engagement_root)
-            rows.append(f"{ip:<35}{tls10:<9}{tls11}")
+        incomplete = []
+        for target in targets:
+            tls10, tls11 = _run_sslscan(target, timeout, engagement_root)
+            if tls10 == "n/a":
+                incomplete.append(f"{target} (timeout)")
+            rows.append(f"{target:<35}{tls10:<9}{tls11}")
         outfile = outdir / "sslscan.txt"
         runner.write_lines(outfile, rows)
-        results.append(ToolResult(tool="sslscan", ran=True, returncode=0, outfile=outfile, lines=len(tls_hosts)))
+        results.append(_ssl_result("sslscan", outfile, len(targets), incomplete))
     else:
         results.append(ToolResult(tool="sslscan", ran=False, error="not installed"))
 
     if runner.have("testssl.sh"):
-        lines = []
-        for ip in tls_hosts:
+        limit = runner.effective_timeout("testssl.sh", timeout)
+        lines, incomplete = [], []
+        for target in targets:
             try:
+                # protocols, certificate, known vulnerabilities; batch = never prompt
                 proc = subprocess.run(
-                    ["testssl.sh", "--quiet", "--color", "0", ip],
-                    capture_output=True, text=True, timeout=min(timeout, 120),
+                    [runner.testssl_bin(), "--quiet", "--color", "0", "--warnings", "batch",
+                     "-p", "-S", "-U", target],
+                    capture_output=True, text=True, errors="replace", timeout=limit,
                 )
             except subprocess.TimeoutExpired as exc:
-                runner.save_raw(engagement_root, f"testssl_{ip}.txt", exc.stdout or "", exc.stderr or "")
-                lines.append(f"{ip} -> timeout after {min(timeout, 120)}s")
+                runner.save_raw(engagement_root, f"testssl_{target}.txt", exc.stdout or "", exc.stderr or "")
+                lines.append(f"{target} -> timeout after {limit}s")
+                incomplete.append(f"{target} (timeout after {limit}s)")
                 continue
-            runner.save_raw(engagement_root, f"testssl_{ip}.txt", proc.stdout, proc.stderr)
+            runner.save_raw(engagement_root, f"testssl_{target}.txt", proc.stdout, proc.stderr)
+            if "Testing protocols" not in proc.stdout:
+                lines.append(f"{target} -> not completed")
+                incomplete.append(f"{target} (no results, see RAW)")
+                continue
+            # case-sensitive: testssl prints "not vulnerable (OK)" for passes
             issues = [
-                ANSI_RE.sub("", ln).strip()
+                " ".join(ANSI_RE.sub("", ln).split())
                 for ln in proc.stdout.splitlines()
-                if re.search(r"VULNERABLE|NOT ok|missing", ln, re.IGNORECASE)
+                if re.search(r"VULNERABLE|NOT ok|\bexpired\b", ln)
             ]
-            summary = ", ".join(issues[:5]) if issues else "no notable issues flagged"
-            lines.append(f"{ip} -> {summary}")
+            issues = list(dict.fromkeys(issues))  # testssl lists some issues once per cipher group checked
+            summary = ", ".join(issues[:8]) if issues else "no notable issues flagged"
+            lines.append(f"{target} -> {summary}")
         outfile = outdir / "testssl.txt"
         runner.write_lines(outfile, lines)
-        results.append(ToolResult(tool="testssl.sh", ran=True, returncode=0, outfile=outfile, lines=len(lines)))
+        results.append(_ssl_result("testssl.sh", outfile, len(targets), incomplete))
     else:
         results.append(ToolResult(tool="testssl.sh", ran=False, error="not installed"))
 
@@ -373,7 +417,7 @@ def _run_git_exposure(hosts: list[str], outdir: Path, timeout: int) -> ToolResul
         if not url:
             continue
         try:
-            resp = requests.get(f"{url}/.git/HEAD", timeout=min(timeout, 10))
+            resp = get_in_scope(requests.get, f"{url}/.git/HEAD", hosts, timeout=min(timeout, 10))
         except requests.RequestException:
             continue
         # A real git HEAD file is tiny and matches one rigid format exactly:
@@ -411,9 +455,11 @@ def _run_clickjack(hosts: list[str], outdir: Path, timeout: int) -> ToolResult:
         if not url:
             continue
         try:
-            resp = requests.get(url, timeout=min(timeout, 10))
+            resp = get_in_scope(requests.get, url, hosts, timeout=min(timeout, 10))
         except requests.RequestException:
             continue
+        if 300 <= resp.status_code < 400:
+            continue  # redirects out of scope: these aren't the page's headers
         xfo = resp.headers.get("X-Frame-Options", "")
         csp = resp.headers.get("Content-Security-Policy", "")
         protected = bool(xfo) or "frame-ancestors" in csp.lower()
@@ -484,7 +530,7 @@ def _run_deser_probe(hosts: list[str], outdir: Path, timeout: int) -> ToolResult
         if not url:
             continue
         try:
-            resp = requests.get(url, timeout=min(timeout, 10), allow_redirects=True)
+            resp = get_in_scope(requests.get, url, hosts, timeout=min(timeout, 10))
         except requests.RequestException:
             continue
         # requests collapses multiple Set-Cookie headers into one comma-joined
@@ -604,7 +650,7 @@ def run_stage9(
         stage.add(r)
 
     tls_hosts = _hosts_with_port(nmap_xml, {"443", "8443"})
-    for r in _run_ssl_checks(tls_hosts, misc_dir, timeout, engagement_root):
+    for r in _run_ssl_checks(_tls_targets(tls_hosts, inscope_ip_file), misc_dir, timeout, engagement_root):
         stage.add(r)
 
     ssh_hosts = _hosts_with_port(nmap_xml, {"22"})

@@ -4806,6 +4806,7 @@ wp-images
 wp-includes
 wp-includes/
 wp-json/wp/v2/users
+wp-sitemap.xml
 wp-links-opml
 wp-load
 wp-login

@@ -6,8 +6,8 @@ Reads only INSCOPE_domain.txt (Stage 3's locked scope gate output).
   gau | filter .js$ (archived JS)   -> JS/js_passive.txt
   merge + dedupe                   -> JS/all_js.txt
   httpx -mc 200 (drop dead links)  -> JS/js_live.txt
-  jsleak -s -l -k                  -> JS/jsleak.txt (secretFinder + linkFinder
-                                       + status-code check, one tool — replaces
+  jsleak -s -l                     -> JS/jsleak.txt (secretFinder + linkFinder,
+                                       no -k: it requests off-scope links; one tool — replaces
                                        standalone SecretFinder/LinkFinder/gf)
   source-map recovery (automatic)   -> JS/sourcemaps.txt + JS/recovered_src/
                                        (any `.js.map`/`sourceMappingURL` found
@@ -52,8 +52,9 @@ from urllib.parse import urljoin
 
 import requests
 
-from . import runner
+from . import jsleak_parse, knowledge, runner
 from .runner import StageResult, ToolResult
+from .scope import filter_inscope_urls
 
 JS_SUFFIX_RE = re.compile(r"\.js(\?|#|$)", re.IGNORECASE)
 
@@ -65,7 +66,7 @@ VENDOR_LIB_NAME_RE = re.compile(
     r"moment|d3|chart(\.?js)?|fontawesome|font-awesome|slick|swiper|polyfill|modernizr|"
     r"axios|select2|datatables|owl\.carousel|aos|gsap|three(\.min)?|highcharts|plotly|"
     r"dompurify|crypto-js|sweetalert2?|toastr|tether|respond|html5shiv|webfont|"
-    r"analytics|gtag|googletagmanager|hotjar|clarity|recaptcha|stripe|braintree)"
+    r"swagger-ui(-bundle|-standalone-preset|-es-bundle(-core)?)?|analytics|gtag|googletagmanager|hotjar|clarity|recaptcha|stripe|braintree)"
     r"[-.\d]*\.(min\.)?js(\?|#|$)",
     re.IGNORECASE,
 )
@@ -97,7 +98,7 @@ def _run_katana_js(inscope_file: Path, outfile: Path, timeout: int, engagement_r
         return ToolResult(tool="katana-js", ran=False, error="not installed")
     try:
         proc = subprocess.run(
-            ["katana", "-list", str(inscope_file), "-silent", "-d", "5", "-jc"],
+            ["katana", "-list", str(inscope_file), "-silent", "-d", "5", "-jc", "-fs", "fqdn"],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -144,7 +145,7 @@ def _run_httpx_live(all_js_file: Path, outfile: Path, timeout: int, engagement_r
         return ToolResult(tool="httpx-js", ran=False, error="all_js.txt is empty, nothing to probe")
     try:
         proc = subprocess.run(
-            ["httpx", "-mc", "200", "-json", "-silent", "-timeout", "5", "-retries", "0", "-threads", "100"],
+            [runner.httpx_bin(), "-mc", "200", "-json", "-silent", "-timeout", "5", "-retries", "0", "-threads", "100"],
             input="\n".join(urls),
             capture_output=True,
             text=True,
@@ -177,6 +178,50 @@ def _live_urls(js_live_file: Path) -> list[str]:
     return urls
 
 
+# -------------------------------------------------------------- outdated libraries
+
+FILENAME_VERSION_RE = re.compile(r"(?<!\d)(\d+)[._-](\d+)[._-](\d+)(?!\d)")
+
+
+def library_version(url: str, content: str) -> tuple[str, str] | None:
+    """(library, version) for an outdated or unsupported library, else None.
+    The file's own banner wins over a version in its name."""
+    name = url.split("?", 1)[0].rsplit("/", 1)[-1].lower()
+    for label, url_re, banner_re, fixed, _ in knowledge.JS_LIBRARIES:
+        banner = re.search(banner_re, content[:4000] if label != "Lodash" else content)
+        if not re.search(url_re, name):
+            continue
+        if banner:
+            version = banner.group(1)
+        else:
+            in_name = FILENAME_VERSION_RE.search(name)
+            if not in_name:
+                continue
+            version = ".".join(in_name.groups())
+        if fixed is None or tuple(int(x) for x in version.split(".")) < fixed:
+            return label, version
+    return None
+
+
+def _check_libraries(urls: list[str], outfile: Path, timeout: int) -> ToolResult:
+    """Reads the unfiltered crawl/archive lists, since vendor libraries are
+    dropped from all_js.txt. Only files the target still serves are reported."""
+    patterns = [url_re for _, url_re, _, _, _ in knowledge.JS_LIBRARIES]
+    lines = []
+    for url in urls:
+        name = url.split("?", 1)[0].rsplit("/", 1)[-1].lower()
+        if not any(re.search(p, name) for p in patterns):
+            continue
+        resp = _get(url, timeout)
+        if resp is None:
+            continue
+        hit = library_version(url, resp.text)
+        if hit:
+            lines.append(f"{hit[0]} {hit[1]} {url}")
+    runner.write_lines(outfile, sorted(set(lines)))
+    return ToolResult(tool="js-libraries", ran=True, returncode=0, outfile=outfile, lines=len(set(lines)))
+
+
 # ---------------------------------------------------------- source maps / minified
 
 SOURCEMAP_COMMENT_RE = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
@@ -192,7 +237,34 @@ def _looks_minified(content: str) -> bool:
     return max(len(ln) for ln in lines) > 500 or len(lines) <= 3
 
 
-def _recover_sourcemaps(js_live_file: Path, outdir: Path, timeout: int) -> tuple[ToolResult, dict]:
+def _get(url: str, timeout: int) -> requests.Response | None:
+    """GET without following redirects, which could leave scope. None unless 200."""
+    try:
+        resp = requests.get(url, timeout=min(timeout, 15), allow_redirects=False)
+    except requests.RequestException:
+        return None
+    return resp if resp.status_code == 200 else None
+
+
+def _write_recovered(dest_base: Path, src_path: str, content: str) -> bool:
+    """Write one source-map entry under dest_base. Both arguments come from the
+    target, so the path is rebuilt without "." or ".." and then checked."""
+    safe = re.sub(r"[^a-zA-Z0-9_./-]", "_", src_path)
+    parts = [p[-100:] for p in safe.split("/") if p not in ("", ".", "..")]
+    if not parts:
+        return False
+    dest = dest_base.joinpath(*parts)
+    try:
+        if not dest.resolve().is_relative_to(dest_base.resolve()):
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, errors="replace")
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _recover_sourcemaps(js_live_file: Path, outdir: Path, timeout: int, inscope_hosts: list[str]) -> tuple[ToolResult, dict]:
     """For each live JS URL, look for a companion source map — either via its
     `//# sourceMappingURL=` comment or the `<file>.js.map` convention — and if
     found, recover the *original* (pre-minification) source tree from the
@@ -211,49 +283,43 @@ def _recover_sourcemaps(js_live_file: Path, outdir: Path, timeout: int) -> tuple
 
     for url in urls:
         candidates = []
-        try:
-            resp = requests.get(url, timeout=min(timeout, 15))
-            if resp.ok:
-                m = SOURCEMAP_COMMENT_RE.search(resp.text[-2000:])
-                if m and not m.group(1).strip().startswith("data:"):
+        resp = _get(url, timeout)
+        if resp is not None:
+            m = SOURCEMAP_COMMENT_RE.search(resp.text[-2000:])
+            if m and not m.group(1).strip().startswith("data:"):
+                try:
                     candidates.append(urljoin(url, m.group(1).strip()))
-        except requests.RequestException:
-            pass
+                except ValueError:
+                    pass
         candidates.append(url + ".map")  # conventional fallback
         if url.lower().endswith(".min.js"):
             candidates.append(url[: -len(".min.js")] + ".min.map")  # e.g. jquery-3.7.1.min.map
 
         for map_url in candidates:
-            try:
-                mresp = requests.get(map_url, timeout=min(timeout, 15))
-            except requests.RequestException:
+            if not filter_inscope_urls([map_url], inscope_hosts):
                 continue
-            if not mresp.ok:
+            mresp = _get(map_url, timeout)
+            if mresp is None:
                 continue
             try:
                 data = mresp.json()
-            except ValueError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
                 continue
 
-            sources = data.get("sources") or []
-            contents = data.get("sourcesContent") or []
-            if not sources or not contents:
+            sources = data.get("sources")
+            contents = data.get("sourcesContent")
+            if not isinstance(sources, list) or not isinstance(contents, list) or not sources or not contents:
                 continue
 
             js_hash = hashlib.sha1(url.encode()).hexdigest()[:10]
             dest_base = recovered_root / js_hash
-            recovered = 0
-            for src_path, src_content in zip(sources, contents):
-                if not src_content:
-                    continue
-                safe_rel = re.sub(r"[^a-zA-Z0-9_./-]", "_", src_path.lstrip("/"))
-                dest = dest_base / safe_rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    dest.write_text(src_content, errors="replace")
-                    recovered += 1
-                except OSError:
-                    continue
+            recovered = sum(
+                _write_recovered(dest_base, src_path, src_content)
+                for src_path, src_content in zip(sources, contents)
+                if isinstance(src_path, str) and isinstance(src_content, str) and src_content
+            )
 
             if recovered:
                 summary.append(f"{url} -> map at {map_url}, recovered {recovered} source file(s) -> {dest_base}")
@@ -282,11 +348,8 @@ def _beautify_minified(js_live_file: Path, already_recovered: dict, outdir: Path
     beaut_dir = outdir / "beautified"
     produced = 0
     for url in urls:
-        try:
-            resp = requests.get(url, timeout=min(timeout, 15))
-        except requests.RequestException:
-            continue
-        if not resp.ok or not _looks_minified(resp.text):
+        resp = _get(url, timeout)
+        if resp is None or not _looks_minified(resp.text):
             continue
 
         beaut_dir.mkdir(parents=True, exist_ok=True)
@@ -338,12 +401,13 @@ def _run_jsleak(js_live_file: Path, outfile: Path, timeout: int, engagement_root
         by_host.setdefault(_host_of(url), []).append(url)
 
     per_host_timeout = max(15, timeout // max(len(by_host), 1))
+    patterns = jsleak_parse.write_pattern_file(outfile.parent / ".jsleak_patterns.yaml")
     all_lines: list[str] = []
     errors: list[str] = []
     for host, host_urls in sorted(by_host.items()):
         try:
             proc = subprocess.run(
-                ["jsleak", "-s", "-l", "-k"],
+                ["jsleak", "-s", "-l", "-t", str(patterns)],
                 input="\n".join(host_urls),
                 capture_output=True,
                 text=True,
@@ -351,12 +415,14 @@ def _run_jsleak(js_live_file: Path, outfile: Path, timeout: int, engagement_root
             )
             runner.save_raw(engagement_root, f"jsleak_{host}.txt", proc.stdout, proc.stderr)
             all_lines.extend(ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip())
+            if proc.returncode != 0:
+                errors.append(f"{host} (exit {proc.returncode}, see RAW)")
         except subprocess.TimeoutExpired as exc:
             runner.save_raw(engagement_root, f"jsleak_{host}.txt", exc.stdout or "", exc.stderr or "")
             errors.append(f"{host} (timeout after {per_host_timeout}s)")
 
     runner.write_lines(outfile, all_lines)
-    error = f"{len(errors)} host(s) skipped: {', '.join(errors)}" if errors else None
+    error = f"{len(errors)} host(s) incomplete: {', '.join(errors)}" if errors else None
     return ToolResult(tool="jsleak", ran=True, returncode=0, outfile=outfile, lines=len(all_lines), error=error)
 
 
@@ -370,13 +436,10 @@ def _download_js(urls: list[str], dest_dir: Path, timeout: int) -> dict:
     for url in urls:
         name = hashlib.sha1(url.encode()).hexdigest()[:16] + ".js"
         local_path = dest_dir / name
-        try:
-            resp = requests.get(url, timeout=min(timeout, 15))
-            if resp.ok:
-                local_path.write_bytes(resp.content)
-                mapping[str(local_path)] = url
-        except requests.RequestException:
-            continue
+        resp = _get(url, timeout)
+        if resp is not None:
+            local_path.write_bytes(resp.content)
+            mapping[str(local_path)] = url
     return mapping
 
 
@@ -537,8 +600,9 @@ def run_stage6(
     for r in (active_r, passive_r):
         if r.outfile:
             raw_urls.update(runner.read_lines(r.outfile))
+    stage.add(_check_libraries(filter_inscope_urls(list(raw_urls), hosts), outdir / "js_libraries.txt", timeout))
     all_js = outdir / "all_js.txt"
-    runner.write_lines(all_js, _strip_vendor_libs(list(raw_urls)))
+    runner.write_lines(all_js, filter_inscope_urls(_strip_vendor_libs(list(raw_urls)), hosts))
     stage.outputs["all_js"] = all_js
 
     live_r = stage.add(_run_httpx_live(all_js, outdir / "js_live.txt", timeout, engagement_root))
@@ -551,7 +615,7 @@ def run_stage6(
     # Automatic .map / minified handling: recover original source from any
     # source map we can find, then js-beautify whatever's left unmapped —
     # both feed into trufflehog/semgrep below as extra scan directories.
-    sourcemap_r, recovered_dirs = _recover_sourcemaps(live_r.outfile, outdir, timeout)
+    sourcemap_r, recovered_dirs = _recover_sourcemaps(live_r.outfile, outdir, timeout, hosts)
     stage.add(sourcemap_r)
     beautify_r = stage.add(_beautify_minified(live_r.outfile, recovered_dirs, outdir, timeout, engagement_root))
 

@@ -19,10 +19,11 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin
 
 from jinja2 import Environment, FileSystemLoader
 
-from modules import knowledge, runner
+from modules import jsleak_parse, knowledge, runner, wpscan_parse
 from modules.grading import VTYPE_LABELS
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -83,9 +84,18 @@ def _stats(engagement_root: Path, findings: list[dict]) -> dict:
     }
 
 
+def _run_status(root: Path) -> list[dict] | None:
+    """Skipped/failed/partial tools; None if the run recorded no status."""
+    try:
+        status = json.loads((root / "run_status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return [{"stage": stage.split(" \u2014 ")[0], **row} for stage, rows in status.items() for row in rows]
+
+
 # --------------------------------------------------------- recon detail tab
 
-ALIVE_LINE_RE = re.compile(r"^(?P<host>\S+)\s+\[(?P<status>[^\]]*)\]\s+\[(?P<title>[^\]]*)\]\s+\[(?P<ip>[^\]]*)\]$")
+ALIVE_LINE_RE = re.compile(r"^(?P<host>\S+)\s+\[(?P<status>[^\]]*)\]\s+\[(?P<title>.*)\]\s+\[(?P<ip>[^\]]*)\]$")
 
 
 def _scope_rows(root: Path) -> list[dict]:
@@ -144,17 +154,19 @@ JS_LINK_KEYWORDS = {"admin", "actuator", "internal", "debug", "config", "backup"
 
 
 def _js_endpoints(root: Path) -> list[dict]:
-    rows = []
-    for line in runner.read_lines(root / "JS" / "jsleak.txt"):
-        m = re.match(r"\[link\]\s*(\S+)\s*:\s*(.+)", line, re.IGNORECASE)
-        if not m:
-            continue
-        asset, path = m.group(1), m.group(2)
-        hit_keywords = [kw for kw in JS_LINK_KEYWORDS if kw in path.lower()]
-        severity = "high" if hit_keywords else "low"
-        reason = f"Path contains '{hit_keywords[0]}'" if hit_keywords else "Discovered via jsleak linkFinder"
-        rows.append({"endpoint": f"{asset}{path}" if path.startswith("/") else path, "reason": reason, "severity": severity})
-    return rows
+    rows = {}
+    for link, js_url in jsleak_parse.links(runner.read_lines(root / "JS" / "jsleak.txt")):
+        try:
+            endpoint = urljoin(js_url, link)
+        except ValueError:
+            endpoint = link
+        hits = sorted(kw for kw in JS_LINK_KEYWORDS if kw in link.lower())
+        rows[endpoint] = {
+            "endpoint": endpoint,
+            "reason": f"Path contains '{hits[0]}'" if hits else "Discovered via jsleak linkFinder",
+            "severity": "high" if hits else "low",
+        }
+    return sorted(rows.values(), key=lambda row: (row["severity"] != "high", row["endpoint"]))
 
 
 VULN_CANDIDATE_CLASSES = [
@@ -207,14 +219,14 @@ def _wpscan_rows(root: Path) -> list[dict]:
     if not wpdir.exists():
         return rows
     for f in sorted(wpdir.glob("*.txt")):
-        for line in runner.read_lines(f):
-            m = re.search(r"Vulnerable (plugin|theme):\s*(\S+)\s*v?([\d.]+)?\s*-\s*(.+)", line, re.IGNORECASE)
-            if m:
-                rows.append({"plugin": f"{m.group(2)} ({m.group(1)})", "version": m.group(3) or "?", "vulnerable_to": m.group(4)})
-                continue
-            m = re.search(r"WordPress version ([\d.]+) identified \((.+)\)", line, re.IGNORECASE)
-            if m:
-                rows.append({"plugin": "WordPress Core", "version": m.group(1), "vulnerable_to": m.group(2)})
+        for item in wpscan_parse.parse(runner.read_lines(f)).items:
+            name = item.name if item.kind == "core" else f"{item.name} ({item.kind})"
+            notes = list(item.vulns)
+            if item.status in ("Insecure", "Outdated"):
+                notes.append(f"{item.status} core version")
+            elif item.latest and not notes:
+                notes.append(f"Outdated, latest is {item.latest}")
+            rows.extend({"plugin": f"{name} on {f.stem}", "version": item.version, "vulnerable_to": n} for n in notes)
     return rows
 
 
@@ -355,7 +367,8 @@ Stage 1 — <code>subdomain/subscraper.txt</code> <code>subfinder.txt</code> <co
 Stage 2 — <code>subdomain/alive_domain.txt</code> <code>login_endpoints.txt</code> <code>framework_map.txt</code><br>
 Stage 3 — <code>subdomain/INSCOPE_domain.txt</code> <code>INSCOPE_subdomain_ip.txt</code> <code>OUT_OF_SCOPE_domain.txt</code><br>
 Stage 4 — <code>nmap/naabu.txt</code> <code>nmap.txt</code> <code>smap.txt</code> <code>shodan.txt</code><br>
-Stage 5 — <code>Loot/katana.txt</code> <code>Loot/gau.txt</code> <code>Loot/arjun.txt</code> <code>Loot/cariddi.txt</code> <code>dirbrute/ffuf_&lt;host&gt;.txt</code> <code>subdomain/nowaf_subs.txt</code> <code>403_subs.txt</code> · triage: <code>Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,debug_logic}.txt</code><br>
+Stage 5 — <code>Loot/katana.txt</code> <code>Loot/gau.txt</code> <code>Loot/cariddi.txt</code> <code>dirbrute/ffuf_&lt;host&gt;.txt</code> <code>subdomain/nowaf_subs.txt</code> <code>403_subs.txt</code><br>
+Stage 6b — <code>Loot/params.txt</code> <code>Loot/arjun.txt</code> · triage: <code>Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,debug_logic}.txt</code><br>
 Stage 6 — <code>JS/js_active.txt</code> <code>js_passive.txt</code> <code>all_js.txt</code> <code>js_live.txt</code> <code>jsleak.txt</code> <code>trufflehog.txt</code> <code>sourcemaps.txt</code> <code>recovered_src/</code> <code>beautified/</code> <code>semgrep.txt</code> (opt-in)<br>
 Stage 7 — <code>subdomain/eyewitness/</code> <code>nmap/eyewitness/</code><br>
 Stage 8 — <code>MISC/cloud_assets.txt</code> <code>MISC/s3_listing_&lt;bucket&gt;.txt</code><br>
@@ -393,6 +406,24 @@ def _focus_areas(root: Path) -> list[dict]:
     return panels
 
 
+def _param_rows(root: Path) -> list[dict]:
+    """Loot/params.txt ("name [source] where") merged with arjun's hits."""
+    rows: dict[str, dict] = {}
+    for line in runner.read_lines(root / "Loot" / "params.txt"):
+        name, source, where = (line.split(" ", 2) + ["", ""])[:3]
+        row = rows.setdefault(name, {"name": name, "sources": [], "where": where})
+        row["sources"].append(source.strip("[]"))
+    for line in runner.read_lines(root / "Loot" / "arjun.txt"):
+        url, _, params = line.partition(" -> params: ")
+        for name in filter(None, params.split(", ")):
+            row = rows.setdefault(name, {"name": name, "sources": [], "where": url})
+            if "arjun" not in row["sources"]:
+                row["sources"].insert(0, "arjun")
+                row["where"] = url
+    # Brute-forced hits first: the site answers to them.
+    return sorted(rows.values(), key=lambda r: ("arjun" not in r["sources"], r["name"].lower()))
+
+
 def _recon_detail(root: Path, vuln_scan: bool) -> dict:
     return {
         "scope_rows": _scope_rows(root),
@@ -402,9 +433,11 @@ def _recon_detail(root: Path, vuln_scan: bool) -> dict:
         "js_endpoints": _js_endpoints(root),
         "vuln_candidates": _vuln_candidates(root),
         "ssti_hint": _ssti_hint(root),
+        "param_rows": _param_rows(root),
         "focus_areas": _focus_areas(root),
         "deser_rows": _deser_rows(root),
         "wpscan_rows": _wpscan_rows(root),
+        "wpscan_hosts": sorted(f.stem for f in (root / "wpscan").glob("*.txt")),
         "ssl_rows": _ssl_rows(root),
         "ike_rows": _ike_rows(root),
         "subzy_rows": _subzy_rows(root),
@@ -430,6 +463,7 @@ def render_report_v2(engagement_root: Path, target: str, output_path: Path, *, v
     env = Environment(loader=FileSystemLoader(str(TEMPLATE_DIR)), autoescape=True)
     template = env.get_template("report_v2.html.j2")
     html = template.render(
+        run_status=_run_status(engagement_root),
         target=target,
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
         stats=_stats(engagement_root, findings),

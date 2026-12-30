@@ -20,7 +20,7 @@ from .runner import StageResult, ToolResult
 from .scope import Scope
 
 ALIVE_LINE_RE = re.compile(
-    r"^(?P<host>\S+)\s+\[(?P<status>[^\]]*)\]\s+\[(?P<title>[^\]]*)\]\s+\[(?P<ip>[^\]]*)\]$"
+    r"^(?P<host>\S+)\s+\[(?P<status>[^\]]*)\]\s+\[(?P<title>.*)\]\s+\[(?P<ip>[^\]]*)\]$"
 )
 
 OOS_HEADER = "# archived only — never read downstream"
@@ -56,13 +56,19 @@ def run_stage3(alive_domain_file: Path, engagement_root: Path) -> StageResult:
         return stage
 
     pairs = _parse_alive_domain(alive_domain_file)
-    if not pairs:
+    # Addresses the client listed get port-scanned even if nothing answered on
+    # the web or no name points at them.
+    listed_ips, too_large = scope.scope_ips()
+    if too_large:
+        stage.add(ToolResult(tool="scope-ips", ran=False,
+                             error=f"range(s) too large to expand, only web-discovered hosts scanned: {', '.join(too_large)}"))
+    if not pairs and not listed_ips:
         stage.add(ToolResult(tool="scope_gate", ran=True, error="alive_domain.txt empty or unparseable"))
         return stage
 
     inscope_hosts: set[str] = set()
     inscope_pairs: list[str] = []
-    oos_lines: list[str] = []
+    oos_lines: list[str] = runner.read_lines(outdir / "excluded_pre_probe.txt")
 
     for host, ip in pairs:
         in_scope, reason = scope.classify(host, ip)
@@ -71,6 +77,9 @@ def run_stage3(alive_domain_file: Path, engagement_root: Path) -> StageResult:
             inscope_pairs.append(f"{host} -> {ip}")
         else:
             oos_lines.append(f"{host} -> {ip}  ({reason})")
+
+    covered = {line.split(" -> ", 1)[1] for line in inscope_pairs}
+    inscope_pairs.extend(f"{ip} -> {ip}" for ip in listed_ips if ip not in covered)
 
     inscope_domain_file = outdir / "INSCOPE_domain.txt"
     inscope_ip_file = outdir / "INSCOPE_subdomain_ip.txt"

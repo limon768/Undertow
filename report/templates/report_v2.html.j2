@@ -245,7 +245,19 @@
       <div class="empty">No findings graded this engagement.</div>
       {% endif %}
     </div>
-  </section>
+      <details class="panel" open>
+      <summary><h2>Checks skipped, failed or incomplete</h2><span class="chevron">▶</span></summary>
+      <div class="panel-body">
+        {% if run_status is none %}<div class="empty">No run status was recorded, so completeness is unknown.</div>
+        {% elif run_status %}
+        <table><thead><tr><th>Stage</th><th>Check</th><th>State</th><th>Reason</th></tr></thead>
+        <tbody>{% for r in run_status %}<tr><td>{{ r.stage }}</td><td>{{ r.tool }}</td><td>{{ r.state }}</td><td>{{ r.reason }}</td></tr>{% endfor %}</tbody>
+        </table>
+        <div class="scope-note">No finding from these checks does not mean the target passed them.</div>
+        {% else %}<div class="empty">Every check ran to completion.</div>{% endif %}
+      </div>
+    </details>
+</section>
 
   <section id="page-vectors" class="page">
     <div class="panel">
@@ -392,6 +404,18 @@
     </details>
 
     <details class="panel">
+      <summary><h2>Parameters</h2><span class="chevron">▶</span></summary>
+      <div class="panel-body">
+        {% if recon.param_rows %}
+        <table><thead><tr><th>Parameter</th><th>Found by</th><th>Example location</th></tr></thead>
+        <tbody>{% for p in recon.param_rows[:200] %}<tr><td><code>{{ p.name }}</code></td><td>{{ p.sources | join(", ") }}</td><td><code>{{ p.where }}</code></td></tr>{% endfor %}</tbody>
+        </table>
+        {% else %}<div class="empty">No parameter results: none were found, or parameter discovery did not run.</div>{% endif %}
+        <div class="scope-note">{% if recon.param_rows|length > 200 %}Showing 200 of {{ recon.param_rows|length }}. {% endif %}url/form/js = read from the site; arjun = the page responded to it. Names from JavaScript are pattern matches and include noise. Full lists: <code>Loot/params.txt</code>, <code>Loot/arjun.txt</code>.</div>
+      </div>
+    </details>
+
+    <details class="panel">
       <summary><h2>Vulnerability candidate checklist (manual verification required)</h2><span class="chevron">▶</span></summary>
       <div class="panel-body">
         {% if recon.vuln_candidates %}
@@ -399,7 +423,7 @@
           <thead><tr><th>Class</th><th>Candidate endpoint</th><th>Full list</th></tr></thead>
           <tbody>{% for v in recon.vuln_candidates %}<tr><td>{{ v.cls }}</td><td><code>{{ v.example }}</code></td><td><code>{{ v.file }}</code></td></tr>{% endfor %}</tbody>
         </table>
-        {% else %}<div class="empty">Stage 5 not run this engagement.</div>{% endif %}
+        {% else %}<div class="empty">Parameter discovery and triage did not run this engagement.</div>{% endif %}
         <div class="scope-note">These are pattern-matched candidates (parameter names that <em>look</em> exploitable), not confirmed vulnerabilities — this tool never auto-exploits. Verify each manually before reporting.</div>
         {% if recon.ssti_hint %}<div class="scope-note"><strong>SSTI verification playbook</strong> — {{ recon.ssti_hint }}</div>{% endif %}
         {% if recon.focus_areas %}
@@ -423,7 +447,8 @@
         <table><thead><tr><th>Plugin / Theme</th><th>Version</th><th>What it's vulnerable to</th></tr></thead>
         <tbody>{% for w in recon.wpscan_rows %}<tr><td>{{ w.plugin }}</td><td>{{ w.version }}</td><td>{{ w.vulnerable_to }}</td></tr>{% endfor %}</tbody>
         </table>
-        {% else %}<div class="empty">No WordPress installations detected this engagement.</div>{% endif %}
+        {% elif recon.wpscan_hosts %}<div class="empty">WordPress detected on {{ recon.wpscan_hosts|join(", ") }}; WPScan reported no vulnerable or outdated components.</div>
+        {% else %}<div class="empty">No WPScan results: either no WordPress was detected, or the scan did not run or complete (check the run log).</div>{% endif %}
       </div>
     </details>
 

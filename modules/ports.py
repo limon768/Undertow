@@ -25,7 +25,8 @@ from .runner import StageResult, ToolResult
 
 # Targeted port list (not a full -p- sweep) — common services + the usual
 # web/db/admin ports seen fronting client apps.
-DEFAULT_PORTS = "21,22,23,25,53,80,110,111,135,139,143,443,445,465,587,993,995,1433,1723,3306,3389,5432,5900,8080,8443"
+DEFAULT_PORTS = ("21,22,23,25,53,80,110,111,135,139,143,443,445,465,587,993,995,1433,1723,3306,3389,5432,5900,8080,8443,"
+                 "81,591,2082,2087,2095,3000,8000,8008,8081,8088,8834,8888,9000,9090,9443,10000")
 
 VULN_LINE_RE = re.compile(r"^Vulnerabilities:\s*(.+)$")
 ORG_LINE_RE = re.compile(r"^Organization:\s*(.+)$")
@@ -290,6 +291,7 @@ def run_stage4(
         stage.add(ToolResult(tool="portscan", ran=False, error="INSCOPE_subdomain_ip.txt has no IPs — nothing to scan"))
         return stage
 
+    timeout = max(timeout, 5 * len(ips))  # a whole range needs longer than one host
     ip_file = outdir / ".inscope_ips.txt"
     runner.write_lines(ip_file, ips)
 

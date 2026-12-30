@@ -1,10 +1,16 @@
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import importlib
 from pathlib import Path
 
+from . import runner
+from .parameters import GF_CATEGORIES
+
 TOOLS_DIR = Path(__file__).parent.parent / "tools"
+INSTALL_LOG = Path(__file__).parent.parent / "install.log"
 SUBSCRAPER_DIR = TOOLS_DIR / "subscraper"
 SUBSCRAPER_PY = SUBSCRAPER_DIR / "subscraper.py"
 VENV_PYTHON = Path(__file__).parent.parent / ".venv" / "bin" / "python"
@@ -48,9 +54,10 @@ TOOLS = {
     },
     "gf":         {
         "install": ("go", "github.com/tomnomnom/gf@latest"),
-        "note": "also needs a pattern pack in ~/.gf — the binary ships with zero patterns "
-                "(this box has github.com/1ndianl33t/Gf-Patterns installed already)",
+        "note": "the binary ships with zero patterns, see gf-patterns",
     },
+    "gf-patterns": {"install": ("data", None), "note": "rerun --check-tools --install to fetch them (github.com/1ndianl33t/Gf-Patterns)"},
+    "wpscan-db":   {"install": ("data", None), "note": "WPScan cannot scan without it — rerun --check-tools --install"},
     "arjun":      {"install": ("pipx", "arjun"), "note": "Kali blocks system pip installs — pipx is the supported path"},
     "jsleak":     {"install": ("go", "github.com/channyein1337/jsleak@latest")},
     "trufflehog": {"install": ("apt", "trufflehog")},
@@ -62,11 +69,34 @@ TOOLS = {
     "ssh-audit":   {"install": ("pipx", "ssh-audit")},
     "sslscan":     {"install": ("apt", "sslscan")},
     "ike-scan":    {"install": ("apt", "ike-scan")},
-    "subzy":       {"install": ("go", "github.com/LukaSikic/subzy@latest")},
+    "subzy":       {"install": ("go", "github.com/PentestPad/subzy@latest")},
     "socialhunter": {"install": ("go", "github.com/utkusen/socialhunter@latest")},
     "nikto":       {"install": ("apt", "nikto")},
     "subscraper": {"install": ("git", "https://github.com/m8sec/subscraper"), "note": "cloned into tools/subscraper, deps in .venv"},
 }
+
+
+_failures: dict[str, str] = {}  # tool -> last error line, for the summary
+_current = ""
+_apt_updated = False
+
+
+def _quiet(argv: list[str], timeout: int) -> bool:
+    """Run an installer without flooding the console; full output goes to
+    install.log. sudo still asks for its password on the terminal."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                              timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        output, ok = (proc.stdout or "") + (proc.stderr or ""), proc.returncode == 0
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        output, ok = str(exc), False
+    with INSTALL_LOG.open("a", encoding="utf-8") as log:
+        log.write(f"$ {' '.join(argv)}\n{output}\n")
+    if not ok:
+        lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+        errors = [ln for ln in lines if ln.startswith("E:")]
+        _failures[_current] = (errors or lines or ["no output"])[-1][:200]
+    return ok
 
 
 def _pip_install(requirements: Path) -> bool:
@@ -141,26 +171,15 @@ def _install_cloned_py_tool(repo_url: str, dest_dir: Path, requirements_name: st
     requirements.txt, not pip-installable system-wide (Kali blocks that) and
     not substantial enough to warrant its own venv.
     """
-    if not dest_dir.exists():
-        try:
-            subprocess.run(
-                ["git", "clone", "--depth", "1", repo_url, str(dest_dir)], check=True, timeout=120,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-            return False
+    if not dest_dir.exists() and not _quiet(["git", "clone", "--depth", "1", repo_url, str(dest_dir)], 120):
+        return False
 
     if not _ensure_venv():
         return False
 
     req_file = dest_dir / requirements_name
     if req_file.exists():
-        try:
-            subprocess.run(
-                [str(VENV_PYTHON), "-m", "pip", "install", "-q", "-r", str(req_file)],
-                check=True, timeout=180,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            return False
+        return _quiet([str(VENV_PYTHON), "-m", "pip", "install", "-q", "-r", str(req_file)], 180)
     return True
 
 
@@ -170,36 +189,97 @@ def _install_subscraper() -> bool:
 
 
 def _install_apt(package: str) -> bool:
-    try:
-        subprocess.run(["sudo", "apt-get", "install", "-y", package], check=True, timeout=300)
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-        return False
+    # A stale package list makes downloads fail on a rolling distro.
+    global _apt_updated
+    if not _apt_updated:
+        _apt_updated = True
+        print("  ... refreshing the apt package list")
+        _quiet(["sudo", "apt-get", "update"], 600)
+    return _quiet(["sudo", "apt-get", "install", "-y", package], 900)
 
 
 def _install_go(module: str) -> bool:
     if not shutil.which("go"):
+        _failures[_current] = "go is not installed"
         return False
-    try:
-        subprocess.run(["go", "install", module], check=True, timeout=300)
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return False
+    return _quiet(["go", "install", module], 900)
 
 
 def _install_pipx(package: str) -> bool:
     if not shutil.which("pipx"):
+        _failures[_current] = "pipx is not installed"
         return False
-    try:
-        subprocess.run(["pipx", "install", package], check=True, timeout=180)
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    return _quiet(["pipx", "install", package], 600)
+
+
+def add_user_bin_dirs() -> None:
+    """go and pipx install into per-user folders that are often not on PATH,
+    which would make installed tools look missing."""
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    extra = [str(Path.home() / d) for d in ("go/bin", ".local/bin")]
+    os.environ["PATH"] = os.pathsep.join(paths + [d for d in extra if d not in paths])
+
+
+# ------------------------------------------------- data the tools need to work
+
+GF_PATTERNS_REPO = "https://github.com/1ndianl33t/Gf-Patterns"
+
+
+def _gf_dir() -> Path:
+    """Same lookup order as gf itself."""
+    config = Path.home() / ".config" / "gf"
+    return config if config.is_dir() else Path.home() / ".gf"
+
+
+def _gf_patterns_present() -> bool:
+    return all((_gf_dir() / f"{c}.json").is_file() for c in GF_CATEGORIES)
+
+
+def _install_gf_patterns() -> bool:
+    """Adds missing pattern files only; existing ones may be hand-edited."""
+    with tempfile.TemporaryDirectory(prefix="undertow_gf_") as tmp:
+        if not _quiet(["git", "clone", "--depth", "1", GF_PATTERNS_REPO, tmp], 120):
+            return False
+        dest = _gf_dir()
+        dest.mkdir(parents=True, exist_ok=True)
+        for pattern in Path(tmp).glob("*.json"):
+            if not (dest / pattern.name).exists():
+                shutil.copy(pattern, dest / pattern.name)
+    return _gf_patterns_present()
+
+
+def _wpscan_db_present() -> bool:
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return any(
+        all((db / f).is_file() for f in ("metadata.json", "wp_fingerprints.json"))
+        for db in (Path.home() / ".wpscan" / "db", cache / "wpscan" / "db")
+    )
+
+
+def _update_wpscan_db() -> bool:
+    if not shutil.which("wpscan"):
         return False
+    return _quiet(["wpscan", "--update"], 600)
+
+
+def _present(name: str) -> bool:
+    if name == "httpx":  # a same-named Python CLI must not count
+        runner._httpx_bin.clear()
+        return runner.httpx_bin() is not None
+    if name == "testssl.sh":
+        return runner.testssl_bin() is not None
+    return shutil.which(name) is not None
 
 
 def check_tools(names: list, auto_install: bool = False) -> dict:
+    global _current, _apt_updated
     status = {}
+    _failures.clear()
+    _apt_updated = False
+    if auto_install:
+        INSTALL_LOG.write_text("", encoding="utf-8")
     for name in names:
+        _current = name
         tool = TOOLS.get(name)
         if tool is None:
             status[name] = "unknown"
@@ -211,7 +291,7 @@ def check_tools(names: list, auto_install: bool = False) -> dict:
             }[name]
             if available_fn():
                 status[name] = "found"
-            elif auto_install and install_fn():
+            elif auto_install and (print(f"  ... installing {name}") or install_fn()):
                 status[name] = "installed"
             elif auto_install:
                 status[name] = "failed"
@@ -219,7 +299,29 @@ def check_tools(names: list, auto_install: bool = False) -> dict:
                 status[name] = "missing"
             continue
 
-        if shutil.which(name):
+        if name == "gf-patterns":
+            if _gf_patterns_present():
+                status[name] = "found"
+            elif auto_install:
+                print(f"  ... fetching {name}")
+                status[name] = "installed" if _install_gf_patterns() else "failed"
+            else:
+                status[name] = "missing"
+            continue
+
+        if name == "wpscan-db":
+            # --install also refreshes an existing database, it goes stale
+            if auto_install:
+                print("  ... updating the WPScan database")
+            if auto_install and _update_wpscan_db():
+                status[name] = "installed"
+            elif _wpscan_db_present():
+                status[name] = "found"
+            else:
+                status[name] = "failed" if auto_install else "missing"
+            continue
+
+        if _present(name):
             status[name] = "found"
             continue
 
@@ -231,10 +333,11 @@ def check_tools(names: list, auto_install: bool = False) -> dict:
             status[name] = "manual"
             continue
 
+        print(f"  ... installing {name}")
         method, target = tool["install"]
         installers = {"apt": _install_apt, "go": _install_go, "pipx": _install_pipx}
         installed = installers[method](target)
-        if installed and shutil.which(name):
+        if installed and _present(name):
             status[name] = "installed"
         else:
             status[name] = "failed"
@@ -243,6 +346,7 @@ def check_tools(names: list, auto_install: bool = False) -> dict:
 
 
 def print_status(status: dict):
+    print("\nSummary:")
     icons = {
         "found": "[OK]",
         "installed": "[INSTALLED]",
@@ -257,3 +361,7 @@ def print_status(status: dict):
         if state in ("manual", "missing", "failed") and note:
             line += f" — {note}"
         print(line)
+        if state == "failed" and name in _failures:
+            print(f"{'':15}error: {_failures[name]}")
+    if "failed" in status.values():
+        print(f"  Full installer output: {INSTALL_LOG}")

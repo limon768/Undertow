@@ -1,3 +1,3 @@
-[secret] https://www.example.com/static/app.min.js : AWS Access Key -> AKIAFAKEEXAMPLE1234 (redacted/fake)
-[secret] https://portal.example.com/assets/config.js : Hardcoded API Token -> sk_live_FAKE00000000 (redacted/fake)
-[link]   https://portal.example.com/assets/config.js : /api/internal/admin/reset-password
+[+] Found [AWS access key ID] [AKIAFAKEEXAMPLE12345] [https://www.example.com/static/app.min.js]
+[+] Found [Stripe live secret key] [sk_live_FAKEFAKEFAKEFAKE0000] [https://portal.example.com/assets/config.js]
+[+] Found link: [/api/internal/admin/reset-password] in [https://portal.example.com/assets/config.js] 

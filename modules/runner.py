@@ -35,7 +35,39 @@ class StageResult:
         return result
 
 
+_httpx_bin: list = []
+
+
+def httpx_bin() -> str | None:
+    """Path of ProjectDiscovery's httpx. On Kali "httpx" is the Python HTTP
+    client's CLI and ProjectDiscovery's ships as httpx-toolkit."""
+    if not _httpx_bin:
+        found = None
+        candidates = (shutil.which("httpx"), str(Path.home() / "go" / "bin" / "httpx"), shutil.which("httpx-toolkit"))
+        for path in candidates:
+            if not path or not shutil.which(path):
+                continue
+            try:
+                proc = subprocess.run([path, "-version"], capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0 and "version" in (proc.stdout + proc.stderr).lower():
+                found = path
+                break
+        _httpx_bin.append(found)
+    return _httpx_bin[0]
+
+
+def testssl_bin() -> str | None:
+    """The Debian/Kali package installs "testssl"; upstream is "testssl.sh"."""
+    return shutil.which("testssl.sh") or shutil.which("testssl")
+
+
 def have(tool: str) -> bool:
+    if tool == "testssl.sh":
+        return testssl_bin() is not None
+    if tool == "httpx":
+        return httpx_bin() is not None
     return shutil.which(tool) is not None
 
 
@@ -46,6 +78,7 @@ def have(tool: str) -> bool:
 # floor it's never run under even if --timeout is set lower.
 SLOW_TOOL_MIN_TIMEOUT = {
     "arjun": 400,
+    "testssl.sh": 600,
     "nuclei": 900,
     "nikto": 400,
     "whatweb": 300,  # parses every alive host fully; passive but chatty

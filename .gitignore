@@ -14,3 +14,4 @@ __pycache__/
 # committed — this repo is the tool, not a record of any engagement's data.
 # Add specific engagement folder names here if one ever gets created inside
 # the repo by accident instead of its own location.
+install.log

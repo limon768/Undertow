@@ -88,6 +88,11 @@ below are still the authoritative spec the code was built to match:
 - `undertow --check-tools [--install]` — Stage 0 tool check
 - `undertow <target> [-C "Client Name"] [-S scope.txt] [-WS web_scope.txt] [-MD example.com] [-OS out-of-scope.txt] [--vuln-scan] [--js-semgrep] ...` —
   full Stage 0–11 pipeline against a target
+- `undertow <target> --scan` (with the same `-C` if used) — Stages 9-11 only, on an
+  earlier run's folder. Takes no scope flags; refuses if `out-of-scope.txt` now
+  excludes an approved host; earlier Stage 9 outputs move to `previous/`.
+- `undertow <target> -MD <domain> --recon-only` — Stages 1-8, then grading and
+  report; Stage 9 is recorded as not run. `--scan` can follow it.
 - `pip3 install -r requirements.txt`
 - No tests/lint/CI exist yet.
 - **Directory scaffold is no longer a separate manual step.** The old `-D <name>`
@@ -177,7 +182,7 @@ below are still the authoritative spec the code was built to match:
   covers it).
 - **Stage 6 JS analysis** follows the JSRecon methodology (bugbountywriteup Medium
   article) for every CLI-automatable part: `katana -d 5 -jc` + `gau` → merge → dedupe
-  → `httpx -mc 200` → `jsleak -s -l -k` (replaces standalone SecretFinder/LinkFinder/
+  → `httpx -mc 200` → `jsleak -s -l` (replaces standalone SecretFinder/LinkFinder/
   gf). `trufflehog` kept as an addition (verifies a leaked key is still *live*, which
   jsleak doesn't check). Nuclei credential-disclosure templates gated behind
   `--vuln-scan`. All_js.txt (the list jsleak/trufflehog/semgrep actually scan) has
@@ -196,11 +201,49 @@ below are still the authoritative spec the code was built to match:
   black-box minified JS, so it runs only behind `--js-semgrep` and additive
   only — never replaces jsleak as the load-bearing secret-finder. LazyEgg (GUI-only,
   not automatable) and manual source-view/browser-extension phases are still dropped.
-- **`gf` requires a manual pattern-pack install** — the binary ships with zero
-  patterns. `github.com/1ndianl33t/Gf-Patterns` is installed into `~/.gf` on this
-  box (14 categories: sqli, xss, lfi, ssrf, redirect, idor, rce, ssti, debug_logic,
-  img-traversal, interestingEXT/params/subs, jsvar), and `toolcheck.py`'s registry
-  covers it (plus `jsleak` and `smap`) — all resolved.
+- **`gf` needs a pattern pack** — the binary ships with zero patterns.
+  `--check-tools --install` fetches `github.com/1ndianl33t/Gf-Patterns` into
+  `~/.gf` (missing files only) and runs `wpscan --update`; scans never download
+  either. Both are listed as `gf-patterns` / `wpscan-db` by `--check-tools`.
+
+## Scope enforcement outside Stage 3
+
+- Scope inputs are validated before anything runs; a missing file or a line the
+  gate would ignore is an error.
+- `scope.txt`/`web_scope.txt` are replaced on each run (`.bak` kept);
+  `out-of-scope.txt` only accumulates.
+- Stage 2 drops excluded hosts before probing (`subdomain/excluded_pre_probe.txt`).
+- Anything that requests harvested URLs must pass them through
+  `scope.filter_inscope_urls` (exact host match against INSCOPE_domain.txt).
+  katana runs with `-fs fqdn`, Stage 6 does not follow redirects, and jsleak runs
+  without `-k`.
+- Not yet covered: redirects followed by httpx/whatweb, Stage 9 checks and
+  screenshot tools.
+
+## JavaScript libraries and TLS
+
+- `JS/js_libraries.txt`: outdated first-party libraries, versions from the file
+  banner or name (`knowledge.JS_LIBRARIES`). CDN-hosted copies are not checked.
+- testssl runs `-p -S -U` per hostname with a 600s floor; an unfinished target
+  makes the tool partial/failed.
+- A crashed arjun batch is retried one URL at a time, but `--disable-redirects`
+  is never passed to arjun itself — it's the confirmed trigger for an open
+  Arjun bug (upstream issue #241) that crashes every URL, not just a bad one.
+  Arjun's own liveness check may follow an off-scope redirect once per URL as
+  a result; its JSON output is rechecked against INSCOPE_domain.txt before any
+  result is written, as the compensating control.
+- testssl's issue list is deduped before the summary line is built.
+
+## Run integrity
+
+- A full run first moves the earlier run's result folders to `previous/<ts>/`.
+- `run_status.json` records every skipped/failed/partial tool; the dashboard
+  lists them.
+- ProjectDiscovery httpx is located via `runner.httpx_bin()`, never by name.
+- Stage 3 adds every `scope.txt` address (ranges up to 4096) to
+  INSCOPE_subdomain_ip.txt for port scanning.
+- Still open: web checks only use 80/443, not alternate ports.
+
 ## Report design notes
 
 - Severity (Critical/High/Medium/Low/Info) maps to a fixed status
@@ -231,6 +274,15 @@ Never leave engagement exports (scope files, credential-bearing notes, client
 names) sitting unencrypted in `/tmp` (world-writable). Parse into an
 appropriate scratch location or the engagement root instead, and re-verify
 nothing sensitive is left behind when done.
+
+## Stage 6b — Parameter Discovery
+
+`modules/parameters.py`, after JS analysis. Names are collected from URL query
+strings, HTML forms and JavaScript into `Loot/params.txt`; arjun then
+brute-forces at most 50 URLs per host in batches of 10 (GET, plus POST only for
+POST-form actions), with `--disable-redirects`. Static files and
+logout/delete-style paths are never brute-forced. Wordlist: collected names +
+`wordlists/params.txt`. gf triage moved here from Stage 5.
 
 ## Stage 7 — Screenshots
 
@@ -341,6 +393,20 @@ every path (the literal `<head>` tag matched). Confirmed live: a 25KB real
 HTML page got flagged as exposed git ref data. Fixed with a strict format
 check — a real git HEAD file is tiny and is either `ref: refs/heads/<branch>`
 or a bare 40-char SHA1, nothing else qualifies.
+
+**WPScan parsing**: `modules/wpscan_parse.py` is the one parser for
+`wpscan/<host>.txt`, used by Stage 10 and Stage 11. Stage 9 saves the whole
+report, because vulnerabilities sit on `| [!] Title:` lines (the old `[+]`-only
+filter dropped them). Checked against WPScan's view templates and sample
+output, not yet against a live scan.
+
+**jsleak**: secrets need `-t` with a pattern file, generated per run from
+`knowledge.JS_SECRET_PATTERNS`; `modules/jsleak_parse.py` is the one parser for
+`JS/jsleak.txt`. Secret values are masked in findings and the report.
+
+**Unsupported software**: end-of-support rules live in
+`knowledge.UNSUPPORTED_SOFTWARE`, matched against framework_map.txt and nmap
+versions. Update the table as branches reach end of life.
 
 ## Stage 11 — Report Generation
 
