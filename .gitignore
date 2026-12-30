@@ -19,3 +19,4 @@ install.log
 # The console's own state: access-code hash, audit log, project index,
 # pasted scope uploads and streamed logs. Engagement data - never commit.
 .dashboard/
+.undertow.config
