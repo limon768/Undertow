@@ -998,16 +998,16 @@ tools. Organized the way a pentest company works, not as a dev harness:
   verdicts, jsleak secret counts, screenshots, skipped/partial/failed tools,
   and one-click opening of the self-contained `report.html` (per-run, incl.
   archived snapshots).
-- **Access control + audit (the professional push requirement)**: first
-  launch sets an access code (salted SHA-256, never stored plaintext);
-  login takes an operator name + the code and issues an HMAC-signed
-  HttpOnly SameSite=Strict session cookie (12h). Every login success/
-  failure, run start/stop, verify start, project create/edit/delete,
-  config change and code change appends to `.dashboard/audit.log` —
-  operator, action, timestamp; secret values are never logged. All API and
-  file routes require the session; file serving is traversal-guarded to
-  inside engagement folders. A Settings option rotates the access code
-  (requires the current code; existing sessions stay valid).
+- **Solo-user by design (2026-12-30 simplification, operator's call)**: no
+  login, no access code, no audit layer — the console is trusted exactly
+  like the CLI next to it. An earlier revision shipped HMAC-signed
+  sessions + an access code + an audit log; it was stripped after one
+  session because the tool has exactly one operator. What remains of the
+  security posture: default bind **127.0.0.1**, `--bind` beyond loopback
+  prints a warning (the panel launches live scans and serves engagement
+  data), file serving stays traversal-guarded to inside engagement
+  folders, and `.dashboard/` local state (project index, pasted scope
+  uploads, streamed logs) is gitignored.
 - **Settings**: API-key manager for `.undertow.config` (KNOWN_KEYS shown
   masked, missing ones writable, picked up by CLI runs too) + console
   defaults. Project delete removes only the index entry — engagement run
@@ -1018,22 +1018,22 @@ tools. Organized the way a pentest company works, not as a dev harness:
   one engagement would corrupt each other. Default bind is **127.0.0.1**
   (professional default; use `--bind 0.0.0.0` deliberately for the
   headless-Kali-browsed-elsewhere setup, which prints a warning).
-- `.dashboard/` (access-code hash, audit log, project index, pasted scope
-  uploads, streamed logs) is gitignored — engagement data, never committed.
+- `.dashboard/` (project index, pasted scope uploads, streamed logs) is
+  gitignored — engagement data, never committed.
 
-Validated end-to-end on the live Kali box: setup → login (wrong-code 403,
-audit-logged) → project create (validation: no-scope refused) → grouping
-picks up Northstar_20261230 with all 4 archived snapshots → card stats
-(1 run, 64 findings, 15 XSS confirmed) → report/file serving → verify
-launcher guard → change-code rotation → re-login → project delete (folder
-kept, returns to standalone). Two real bugs found and fixed during that
-validation, both classic single-write slips: `projects_overview`'s regex
-was missing its closing brace (`_\d{8` — never matched anything, so every
-project showed 0 runs; `project_runs` had it right, which is why detail
-pages worked while cards didn't) and `_run_info` built snapshot paths as
-`folder/<ts>` instead of `folder/previous/<ts>` (crashed the detail API on
-any project with archived runs — found by the API test, traceback in the
-server log).
+Validated end-to-end on the live Kali box (both revisions): project create
+(validation: no-scope refused) → grouping picks up Northstar_20261230 with
+all 4 archived snapshots → card stats (1 run, 64 findings, 15 XSS
+confirmed) → report/file serving → verify launcher guard → project delete
+(folder kept, returns to standalone); the auth revision additionally proved
+login/audit/code-rotation before being stripped. Two real bugs found and
+fixed during that validation, both classic single-write slips:
+`projects_overview`'s regex was missing its closing brace (`_\d{8` — never
+matched anything, so every project showed 0 runs; `project_runs` had it
+right, which is why detail pages worked while cards didn't) and
+`_run_info` built snapshot paths as `folder/<ts>` instead of
+`folder/previous/<ts>` (crashed the detail API on any project with
+archived runs — found by the API test, traceback in the server log).
 
 ## Next session
 

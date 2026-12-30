@@ -2,11 +2,10 @@
 """UNDERTOW dashboard -- project-based web console for the recon pipeline.
 
     python3 dashboard.py [--port 8000] [--bind 127.0.0.1]
-                         [target] [-C "Client Name"]
 
-A thin, professional control surface over the exact same `undertow.py`
-invocation the CLI runs (no separate code path) plus the `verify/` tools.
-Stdlib only. Organized the way a pentest company works:
+A thin, simple control surface over the exact same `undertow.py` invocation
+the CLI runs (no separate code path) plus the `verify/` tools. Stdlib only.
+Organized the way a pentest engagement actually works:
 
   Projects   an engagement = a project (client/program name, target,
              authorized scope, notes, lifecycle status). The CLI already
@@ -22,30 +21,20 @@ Stdlib only. Organized the way a pentest company works:
              streaming into a persistent log drawer, full process-group
              Stop, and the run's report/findings appear on the project
              page when it completes.
-  Security   first launch sets an access code; every login records the
-             operator name, and every action (run start/stop, verify
-             start, project create/edit, config change, login success or
-             failure) is appended to .dashboard/audit.log. All API and
-             file routes require a signed session cookie (HttpOnly,
-             SameSite=Strict, 12h expiry, HMAC-signed server-side).
-             Default bind is 127.0.0.1 -- use --bind deliberately when
-             the panel must be reachable from another box, because this
-             panel launches live scans at client scope.
 
-Audit note: the audit log records who did what and when, never secret
-values (config values are stored, not logged; access codes are only ever
-stored as salted SHA-256 hashes).
+Solo-user by design: no login, no access code, no audit layer -- the
+operator runs this console exactly like they run the CLI next to it. It
+still launches live scans at client scope, so the same discipline as the
+CLI applies: default bind is 127.0.0.1, and --bind beyond loopback only
+on a network you control. `.dashboard/` (project index, pasted scope
+uploads, streamed logs) is local state, never committed.
 """
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import os
 import re
-import secrets
 import shlex
 import signal
 import subprocess
@@ -53,7 +42,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -63,8 +52,6 @@ UPLOAD_DIR = DASH_DIR / "uploads"
 LOG_DIR = DASH_DIR / "logs"
 SETTINGS_FILE = DASH_DIR / "settings.json"
 PROJECTS_FILE = DASH_DIR / "projects.json"
-AUDIT_FILE = DASH_DIR / "audit.log"
-SECRET_FILE = DASH_DIR / "secret.json"
 CONFIG_FILE = REPO_ROOT / ".undertow.config"
 
 # The pipeline creates engagement folders in its working directory; the
@@ -78,91 +65,7 @@ KNOWN_KEYS = {
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,40}$")
 ENGAGEMENT_DIR_RE = re.compile(r"([A-Za-z0-9._ -]+_\d{8})[/\\]")
 PROJECT_STATUSES = ("planning", "active", "reporting", "closed")
-DASHBOARD_VERSION = "1.0"
-SESSION_HOURS = 12
-
-
-# --------------------------------------------------------------- auth + audit
-
-def _load_secret() -> dict:
-    """Load (or create) the dashboard's persistent secrets: the access-code
-    hash and the HMAC key that signs session cookies."""
-    if SECRET_FILE.exists():
-        try:
-            data = json.loads(SECRET_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("hmac_key"):
-                return data
-        except (OSError, ValueError):
-            pass
-    data = {
-        "salt": secrets.token_hex(16),
-        "code_hash": "",           # set by /api/setup on first launch
-        "hmac_key": secrets.token_hex(32),
-        "created": datetime.now().isoformat(timespec="seconds"),
-    }
-    DASH_DIR.mkdir(parents=True, exist_ok=True)
-    SECRET_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return data
-
-
-def access_code_set() -> bool:
-    return bool(_load_secret().get("code_hash"))
-
-
-def set_access_code(code: str) -> None:
-    sec = _load_secret()
-    sec["salt"] = secrets.token_hex(16)
-    sec["code_hash"] = hashlib.sha256((sec["salt"] + code).encode("utf-8")).hexdigest()
-    SECRET_FILE.write_text(json.dumps(sec, indent=2), encoding="utf-8")
-
-
-def check_access_code(code: str) -> bool:
-    sec = _load_secret()
-    want = sec.get("code_hash") or ""
-    got = hashlib.sha256((sec.get("salt", "") + code).encode("utf-8")).hexdigest()
-    return bool(want) and hmac.compare_digest(want, got)
-
-
-def make_session(operator: str) -> str:
-    sec = _load_secret()
-    payload = base64.urlsafe_b64encode(json.dumps({
-        "op": operator, "exp": (datetime.now() + timedelta(hours=SESSION_HOURS)).isoformat(timespec="seconds"),
-    }).encode("utf-8")).decode("ascii")
-    sig = hmac.new(sec["hmac_key"].encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
-def check_session(cookie: str | None) -> str | None:
-    """Operator name if the session cookie is valid, else None."""
-    if not cookie:
-        return None
-    for part in cookie.split(";"):
-        if part.strip().startswith("utwsess="):
-            token = part.strip().split("=", 1)[1]
-            break
-    else:
-        return None
-    if "." not in token:
-        return None
-    payload, sig = token.rsplit(".", 1)
-    sec = _load_secret()
-    want = hmac.new(sec["hmac_key"].encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, sig):
-        return None
-    try:
-        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if datetime.fromisoformat(data["exp"]) < datetime.now():
-        return None
-    return str(data.get("op") or "operator")
-
-
-def audit(event: str, detail: str = "") -> None:
-    DASH_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with AUDIT_FILE.open("a", encoding="utf-8") as fh:
-        fh.write(f"[{stamp}] {event}{(' ' + detail) if detail else ''}\n")
+DASHBOARD_VERSION = "1.1"
 
 
 # --------------------------------------------------------------- run state
@@ -239,8 +142,7 @@ def _reader(proc: subprocess.Popen, log_file) -> None:
         STATE.notes_pending = ""
 
 
-def start_process(argv: list[str], kind: str, operator: str, project: str | None,
-                  notes: str = "") -> tuple[bool, str]:
+def start_process(argv: list[str], kind: str, project: str | None, notes: str = "") -> tuple[bool, str]:
     with STATE.lock:
         if STATE.running():
             return False, f"a {STATE.kind} run is already active -- stop it first"
@@ -270,14 +172,12 @@ def start_process(argv: list[str], kind: str, operator: str, project: str | None
         return False, f"failed to start: {exc}"
     with STATE.lock:
         STATE.proc = proc
-    STATE.append(f"[dashboard] started by {operator}: "
-                 + " ".join(shlex.quote(a) for a in argv))
-    audit("RUN-START", f"kind={kind} project={project or '-'} by={operator}")
+    STATE.append("[dashboard] started: " + " ".join(shlex.quote(a) for a in argv))
     threading.Thread(target=_reader, args=(proc, log_file), daemon=True).start()
     return True, "started"
 
 
-def stop_process(operator: str) -> tuple[bool, str]:
+def stop_process() -> tuple[bool, str]:
     proc = STATE.proc
     if proc is None or proc.poll() is not None:
         return False, "no active run"
@@ -296,7 +196,6 @@ def stop_process(operator: str) -> tuple[bool, str]:
             else:
                 proc.kill()
         STATE.append("[dashboard] run stopped by operator")
-        audit("RUN-STOP", f"by={operator}")
         return True, "stopped"
     except (OSError, ProcessLookupError) as exc:
         return False, f"stop failed: {exc}"
@@ -645,15 +544,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _json_auth(self, obj, status: int = 200) -> None:
-        data = json.dumps(obj).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Set-Cookie", "utwsess=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
-        self.end_headers()
-        self.wfile.write(data)
-
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
@@ -664,24 +554,12 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return {}
 
-    def _operator(self) -> str | None:
-        return check_session(self.headers.get("Cookie"))
-
     # ---- GET
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             return self._page()
-        if path == "/api/bootstrap":
-            return self._json({"needs_setup": not access_code_set(),
-                               "logged_in": self._operator() is not None,
-                               "operator": self._operator(),
-                               "version": DASHBOARD_VERSION,
-                               "engagements_root": str(REPO_ROOT)})
         if path == "/api/log":
-            op = self._operator()
-            if op is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             after = 0
             if "?" in self.path:
                 from urllib.parse import parse_qs
@@ -690,12 +568,8 @@ class Handler(BaseHTTPRequestHandler):
             snap["running"] = STATE.running()
             return self._json(snap)
         if path == "/api/projects":
-            if self._operator() is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             return self._json(projects_overview())
         if path.startswith("/api/projects/"):
-            if self._operator() is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             slug = path.split("/api/projects/", 1)[1]
             projects = load_projects()
             if slug not in projects:
@@ -711,23 +585,17 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": summary,
             })
         if path.startswith("/api/folder/"):
-            if self._operator() is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             folder = path.split("/api/folder/", 1)[1]
             summary = engagement_summary(folder)
             if summary is None:
                 return self._json({"error": "no such engagement"}, 404)
             return self._json(summary)
         if path == "/api/config":
-            if self._operator() is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             cfg = read_config()
             known = {k: {"desc": d, "present": k in cfg,
                          "masked": mask(cfg.get(k, ""))} for k, d in KNOWN_KEYS.items()}
             return self._json({"path": str(CONFIG_FILE), "known": known, "defaults": load_settings()})
         if path.startswith("/files/"):
-            if self._operator() is None:
-                return self._json_auth({"error": "not signed in"}, 401)
             return self._serve_file(path)
         return self._json({"error": "not found"}, 404)
 
@@ -759,57 +627,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         body = self._body()
 
-        if path == "/api/setup":
-            if access_code_set():
-                return self._json({"ok": False, "error": "access code already set"}, 400)
-            code = (body.get("code") or "").strip()
-            if len(code) < 6:
-                return self._json({"ok": False, "error": "access code must be at least 6 characters"}, 400)
-            set_access_code(code)
-            audit("SETUP", "access code set")
-            return self._json({"ok": True})
-        if path == "/api/login":
-            op = (body.get("operator") or "").strip()[:60] or "operator"
-            code = (body.get("code") or "").strip()
-            if check_access_code(code):
-                token = make_session(op)
-                audit("LOGIN-OK", f"operator={op}")
-                data = json.dumps({"ok": True, "operator": op}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Set-Cookie",
-                                 f"utwsess={token}; Max-Age={SESSION_HOURS * 3600}; Path=/; HttpOnly; SameSite=Strict")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
-            audit("LOGIN-FAIL", f"operator={op}")
-            return self._json({"ok": False, "error": "wrong access code"}, 403)
-        if path == "/api/logout":
-            op = self._operator()
-            if op:
-                audit("LOGOUT", f"operator={op}")
-            return self._json_auth({"ok": True})
-
-        # everything past here needs a session
-        op = self._operator()
-        if op is None:
-            return self._json_auth({"error": "not signed in"}, 401)
-
-        if path == "/api/change-code":
-            current = (body.get("current") or "").strip()
-            new = (body.get("code") or "").strip()
-            if not check_access_code(current):
-                audit("CODE-CHANGE-FAIL", f"by={op}")
-                return self._json({"ok": False, "error": "current access code is wrong"}, 403)
-            if len(new) < 6:
-                return self._json({"ok": False, "error": "new access code must be at least 6 characters"}, 400)
-            set_access_code(new)
-            audit("CODE-CHANGE", f"by={op}")
-            return self._json({"ok": True})
-
         if path == "/api/stop":
-            ok, msg = stop_process(op)
+            ok, msg = stop_process()
             return self._json({"ok": ok, "error": None if ok else msg})
 
         if path == "/api/projects":
@@ -832,10 +651,8 @@ class Handler(BaseHTTPRequestHandler):
                 "md_domain": (body.get("md_domain") or "").strip(),
                 "notes": (body.get("notes") or "").strip(),
                 "status": "planning", "created": datetime.now().isoformat(timespec="minutes"),
-                "created_by": op,
             }
             save_projects(projects)
-            audit("PROJECT-CREATE", f"client={client} target={target} by={op}")
             return self._json({"ok": True, "slug": slug})
 
         if path.startswith("/api/projects/") and path.endswith("/delete"):
@@ -848,7 +665,6 @@ class Handler(BaseHTTPRequestHandler):
             # returns to the "standalone" list.
             del projects[slug]
             save_projects(projects)
-            audit("PROJECT-DELETE", f"project={slug} by={op}")
             return self._json({"ok": True})
 
         if path.startswith("/api/projects/") and path.endswith("/run"):
@@ -859,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
             argv, error, notes = build_project_argv(projects[slug], body.get("opts") or {})
             if argv is None:
                 return self._json({"ok": False, "error": error}, 400)
-            ok, msg = start_process(argv, "pipeline", op, slug, notes)
+            ok, msg = start_process(argv, "pipeline", slug, notes)
             if ok:
                 projects[slug]["status"] = "active"
                 save_projects(projects)
@@ -877,8 +693,7 @@ class Handler(BaseHTTPRequestHandler):
             folder = runs[0]["folder"] if runs else None
             if not folder:
                 return self._json({"ok": False, "error": "project has no completed run to verify against"}, 400)
-            ok, msg = start_process([sys.executable, f"verify/{vclass}.py", folder], vclass, op, slug)
-            audit("VERIFY-START", f"project={slug} vclass={vclass} folder={folder} by={op}") if ok else None
+            ok, msg = start_process([sys.executable, f"verify/{vclass}.py", folder], vclass, slug)
             return self._json({"ok": ok, "error": None if ok else msg})
 
         if path.startswith("/api/projects/"):
@@ -887,15 +702,12 @@ class Handler(BaseHTTPRequestHandler):
             if slug not in projects:
                 return self._json({"ok": False, "error": "no such project"}, 404)
             meta = projects[slug]
-            changed = []
             for field in ("status", "notes", "target", "scope", "web_scope", "out_of_scope", "md_domain"):
                 if field in body:
                     meta[field] = str(body[field]).strip()
-                    changed.append(field)
             if meta.get("status") not in PROJECT_STATUSES:
                 meta["status"] = "planning"
             save_projects(projects)
-            audit("PROJECT-EDIT", f"project={slug} fields={','.join(changed)} by={op}")
             return self._json({"ok": True})
 
         if path == "/api/config":
@@ -907,7 +719,6 @@ class Handler(BaseHTTPRequestHandler):
                 upsert_config(key, value)
             except OSError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 500)
-            audit("CONFIG-SET", f"key={key} by={op}")
             return self._json({"ok": True})
 
         if path == "/api/settings":
@@ -1087,10 +898,6 @@ PAGE = r"""<!doctype html>
       <button class="tab-btn" data-page="settings">Settings</button>
     </nav>
   </div>
-  <div class="who">
-    <span id="who-op"></span>
-    <button class="btn small" id="btn-logout">Sign out</button>
-  </div>
 </header>
 
 <main>
@@ -1113,15 +920,6 @@ PAGE = r"""<!doctype html>
       </div>
       <div class="flexrow" style="margin-top:12px"><button class="btn primary" id="btn-save-defaults">Save defaults</button></div>
     </div>
-    <div class="panel">
-      <h2>Access code</h2>
-      <div class="flexrow">
-        <input type="password" id="cc-current" placeholder="current access code" style="max-width:220px">
-        <input type="password" id="cc-new" placeholder="new access code (min 6 chars)" style="max-width:220px">
-        <button class="btn" id="btn-change-code">Change access code</button>
-      </div>
-      <div class="scope-note">Changing the code does not sign out active sessions, but the next login needs the new code. The change is audit-logged.</div>
-    </div>
   </section>
 </main>
 
@@ -1137,7 +935,7 @@ PAGE = r"""<!doctype html>
   <div id="log"></div>
 </div>
 
-<footer>UNDERTOW · internal engagement console — authorized targets only · every action is audit-logged</footer>
+<footer>UNDERTOW · internal engagement console — authorized targets only</footer>
 
 <div id="overlays"></div>
 <div id="toast"></div>
@@ -1146,7 +944,7 @@ PAGE = r"""<!doctype html>
 "use strict";
 const VTYPE_ORDER = ["secret","misconfig","takeover","outdated","tls","access","injection","network"];
 const $ = id => document.getElementById(id);
-let OPERATOR = null, CURRENT_PROJECT = null;
+let CURRENT_PROJECT = null;
 
 function el(tag, cls, text) { const n = document.createElement(tag);
   if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
@@ -1168,61 +966,13 @@ function overlay(title, sub, buildBody) {
 }
 async function api(path, opts) {
   const r = await fetch(path, opts ? Object.assign({headers:{"Content-Type":"application/json"}}, opts) : undefined);
-  if (r.status === 401) { showLogin(); throw new Error("signed out"); }
   return r;
 }
 
-// ---------- auth flow
-async function boot() {
-  const r = await fetch("/api/bootstrap"); const j = await r.json();
-  if (j.needs_setup) return showSetup();
-  if (!j.logged_in) return showLogin();
-  OPERATOR = j.operator;
-  $("who-op").textContent = "operator: " + j.operator;
+// ---------- boot
+function boot() {
   loadProjects(); loadConfig(); poll();
 }
-function showSetup() {
-  const ov = overlay("Set an access code",
-    "First launch of this console. The access code gates who can start scans — pick something your team will actually remember.",
-    (body, close) => {
-      const i1 = el("input"); i1.type = "password"; i1.placeholder = "access code (min 6 chars)";
-      const i2 = el("input"); i2.type = "password"; i2.placeholder = "repeat access code";
-      body.appendChild(i1); body.appendChild(i2);
-      const btn = el("button", "btn primary", "Save code");
-      btn.addEventListener("click", async () => {
-        if (i1.value.length < 6) return toast("code too short", true);
-        if (i1.value !== i2.value) return toast("codes do not match", true);
-        const r = await api("/api/setup", {method:"POST", body: JSON.stringify({code: i1.value})});
-        const j = await r.json();
-        if (j.ok) { close(); toast("access code saved — sign in"); showLogin(); }
-        else toast(j.error, true);
-      });
-      body.lastChild.appendChild(btn);
-    });
-  return ov;
-}
-function showLogin() {
-  OPERATOR = null;
-  const ov = overlay("Sign in", "Enter your name (for the audit log) and the console access code.",
-    (body, close) => {
-      const iop = el("input"); iop.placeholder = "your name (recorded in the audit log)";
-      const ic = el("input"); ic.type = "password"; ic.placeholder = "access code";
-      body.appendChild(iop); body.appendChild(ic);
-      const btn = el("button", "btn primary", "Sign in");
-      btn.addEventListener("click", async () => {
-        const r = await fetch("/api/login", {method:"POST", headers:{"Content-Type":"application/json"},
-          body: JSON.stringify({operator: iop.value, code: ic.value})});
-        const j = await r.json();
-        if (j.ok) { close(); boot(); } else toast(j.error || "login failed", true);
-      });
-      const kb = el("button", "btn", "Cancel");
-      kb.addEventListener("click", close);
-      body.lastChild.appendChild(kb); body.lastChild.prepend(btn);
-      iop.focus();
-    });
-  return ov;
-}
-$("btn-logout").addEventListener("click", async () => { await api("/api/logout", {method:"POST"}); showLogin(); });
 
 // ---------- tabs
 document.querySelectorAll("nav.tabs button").forEach(btn => btn.addEventListener("click", () => {
@@ -1245,7 +995,6 @@ function logClass(line) {
   return "l-dim";
 }
 async function poll() {
-  if (OPERATOR === null) return;
   try {
     const r = await api("/api/log?after=" + lastLine);
     const j = await r.json();
@@ -1445,7 +1194,7 @@ async function loadProject(slug) {
   const del = el("button", "btn danger", "Delete");
   del.title = "Removes the project entry only -- run folders are kept and return to the standalone list";
   del.addEventListener("click", () => {
-    const ov = overlay("Delete project?", "This removes the project entry only. Engagement run folders are never deleted -- they return to the standalone list. The action is audit-logged.",
+    const ov = overlay("Delete project?", "This removes the project entry only. Engagement run folders are never deleted -- they return to the standalone list.",
       (body, close) => {
         const btn = el("button", "btn danger", "Delete project");
         btn.addEventListener("click", async () => {
@@ -1465,7 +1214,7 @@ async function loadProject(slug) {
   head.appendChild(top);
   head.appendChild(el("div", "scope-note",
     "verify/ sends live payloads at this project's in-scope hosts — active exploitation testing, " +
-    "run only where the engagement's authorization covers it. All actions are audit-logged."));
+    "run only where the engagement's authorization covers it."));
   det.appendChild(head);
 
   const s = j.summary;
@@ -1731,7 +1480,7 @@ function runModal(j) {
 async function startVerify(j, vclass) {
   const ok = await new Promise(res => {
     const ov = overlay("Confirm — verify/" + vclass + ".py",
-      "This sends live exploitation payloads at " + j.client + "'s in-scope hosts. Only continue if the engagement's authorization covers active testing. The action is audit-logged.",
+      "This sends live exploitation payloads at " + j.client + "'s in-scope hosts. Only continue if the engagement's authorization covers active testing.",
       (body, close) => {
         const btn = el("button", "btn danger", "I'm authorized — run it");
         btn.addEventListener("click", () => { close(); res(true); });
@@ -1783,14 +1532,6 @@ $("btn-save-defaults").addEventListener("click", async () => {
     body: JSON.stringify({timeout: $("d-timeout").value, extra_ports: $("d-extra-ports").value})});
   toast("saved");
 });
-$("btn-change-code").addEventListener("click", async () => {
-  if (!$("cc-current").value || $("cc-new").value.length < 6) return toast("fill both fields (new code min 6 chars)", true);
-  const r = await api("/api/change-code", {method:"POST",
-    body: JSON.stringify({current: $("cc-current").value, code: $("cc-new").value})});
-  const j = await r.json();
-  if (j.ok) { toast("access code changed"); $("cc-current").value = ""; $("cc-new").value = ""; }
-  else toast(j.error, true);
-});
 
 boot();
 </script>
@@ -1801,22 +1542,19 @@ boot();
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="dashboard.py", description=__doc__.splitlines()[0])
-    ap.add_argument("target", nargs="?", help=argparse.SUPPRESS)   # accepted for parity; projects own the target now
-    ap.add_argument("-C", "--client-name", help=argparse.SUPPRESS)
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--bind", default="127.0.0.1",
                     help="listen address (default 127.0.0.1 — this panel launches live "
-                         "scans; bind it to the engagement network only when you must)")
+                         "scans; bind it beyond loopback only on a network you control)")
     args = ap.parse_args()
 
     DASH_DIR.mkdir(parents=True, exist_ok=True)
-    _load_secret()
     server = Server((args.bind, args.port), Handler)
     url = f"http://{args.bind if args.bind != '0.0.0.0' else '127.0.0.1'}:{args.port}/"
     print(f"[+] UNDERTOW engagement console v{DASHBOARD_VERSION} on {args.bind}:{args.port}  ->  {url}")
     if args.bind not in ("127.0.0.1", "localhost", "::1"):
         print("[!] listening beyond loopback: this panel launches live scans and serves")
-        print("[!] engagement data after an access-code login. Keep it on the engagement network only.")
+        print("[!] engagement data with no auth layer. Keep it on a network you control.")
     print("[!] one process at a time (a pipeline run or a verify run). Ctrl+C to stop.")
     try:
         server.serve_forever()
@@ -1824,7 +1562,7 @@ def main() -> int:
         print("\n[*] bye")
     finally:
         if STATE.running():
-            stop_process("shutdown")
+            stop_process()
     return 0
 
 
