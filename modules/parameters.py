@@ -6,7 +6,7 @@ INSCOPE_domain.txt and files earlier stages produced from it.
   collect  URL query strings, HTML forms, JavaScript,
            OpenAPI/Swagger schemas                  -> Loot/params.txt
   trim     static files / duplicates / logout-style URLs out, capped per host
-  brute    arjun, in small batches                   -> Loot/arjun.txt
+  brute    x8 (preferred; arjun fallback), in batches   -> Loot/x8.txt (or Loot/arjun.txt)
   triage   gf over URLs + discovered parameters      -> Loot/vuln_candidates/
 
 gf output stays a manual-verification checklist (absolute rule 5).
@@ -72,13 +72,14 @@ def _openapi_query_names(op: dict) -> list[str]:
 
 
 class _Page(HTMLParser):
-    """Form actions, their field names, and links."""
+    """Form actions, their field names, links, and the scripts the page loads."""
 
     def __init__(self) -> None:
         super().__init__()
         self.forms: list[tuple[str, str, list[str]]] = []  # action, method, names
         self.loose: list[str] = []  # fields outside any form
         self.links: list[str] = []
+        self.scripts: list[str] = []  # <script src=...> URLs
         self._form: list | None = None
 
     def handle_starttag(self, tag, attrs):
@@ -90,6 +91,8 @@ class _Page(HTMLParser):
             (self._form[2] if self._form else self.loose).append(a["name"])
         elif tag == "a" and a.get("href"):
             self.links.append(a["href"])
+        elif tag == "script" and a.get("src"):
+            self.scripts.append(a["src"])
 
     def handle_endtag(self, tag):
         if tag == "form":
@@ -115,6 +118,16 @@ def _split(url: str):
 def _query_names(url: str) -> list[str]:
     parts = _split(url)
     return [k for k, _ in parse_qsl(parts.query, keep_blank_values=True)] if parts else []
+
+
+def _norm_url(url: str) -> str:
+    """URL without query/fragment, for matching a JS file between a page's
+    <script src> (often carries a cache-buster like ?ver=1.0.0) and the
+    js_live.txt entry."""
+    parts = _split(url)
+    if not parts:
+        return url
+    return urlunsplit(parts._replace(query="", fragment=""))
 
 
 def js_names(text: str) -> set[str]:
@@ -175,6 +188,10 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
 
     gets = list(urls) + [f"https://{h}/" for h in hosts]
     posts: list[str] = []
+    # normalized JS URL -> pages that load it (script src -> owning page),
+    # so JS-collected parameter names get attributed to the page that runs
+    # the script, not the .js file itself (see the [js] loop below).
+    js_pages: dict[str, list[str]] = {}
 
     # OpenAPI/Swagger schemas from the merged URL pool: every declared GET
     # endpoint joins the arjun candidate pool, and every declared query
@@ -199,11 +216,21 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
                 continue
             gets.append(endpoint)
             names: list[str] = []
-            for op in (ops or {}).values():
+            post_ops = False
+            for method, op in (ops or {}).items():
                 if isinstance(op, dict):
                     names += [n for n in _openapi_query_names(op) if n not in names]
+                    if str(method).lower() in ("post", "put", "patch"):
+                        post_ops = True
             for name in names:
                 add(name, "openapi", endpoint)
+            # A POST/PUT/PATCH endpoint declared in the spec (webhook
+            # registration, fetch helpers, ...) only reveals its body
+            # parameters to the POST brute-forcer -- which used to run only
+            # on form actions, so OpenAPI-declared POST endpoints never got
+            # probed (missed Northstar's /api/v1/webhooks -> url SSRF).
+            if post_ops and endpoint not in posts:
+                posts.append(endpoint)
     for page_url in select_urls(gets):
         resp = _get(page_url, timeout)
         if resp is None or "html" not in resp.headers.get("content-type", "").lower():
@@ -234,14 +261,36 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
                 gets.append(link)
                 for name in _query_names(link):
                     add(name, "url", link)
+        for src in page.scripts:
+            try:
+                js_url = urljoin(page_url, src)
+            except ValueError:
+                continue
+            if not filter_inscope_urls([js_url], hosts):
+                continue
+            owners = js_pages.setdefault(_norm_url(js_url), [])
+            if page_url not in owners:
+                owners.append(page_url)
 
     for js_url in _live_urls(root / "JS" / "js_live.txt"):
         if not filter_inscope_urls([js_url], hosts):
             continue
         resp = _get(js_url, timeout)
         if resp is not None:
-            for name in js_names(resp.text):
-                add(name, "js", js_url)
+            names = js_names(resp.text)
+            # A JS-collected param name is consumed ON the page that loads
+            # the script, not on the .js URL itself: ?ref= / ?ts= are read by
+            # campaign.js but the XSS target is /campaign?ref=... (probing
+            # the .js URL with ?ref= never reflects and is not the sink --
+            # Northstar V-010/V-012 were uncatchable this way). Attribute to
+            # each referring page; fall back to the JS URL only when no
+            # crawled page referenced the file (e.g. inline-only or
+            # dynamically-loaded scripts).
+            this_js = _norm_url(js_url)
+            js_owners = js_pages.get(this_js) or [js_url]
+            for owner in js_owners:
+                for name in names:
+                    add(name, "js", owner)
     recovered = root / "JS" / "recovered_src"
     for f in (sorted(recovered.rglob("*")) if recovered.is_dir() else []):
         if f.is_file():
@@ -264,6 +313,76 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
 # rest of its batch still gets scanned); this signature records the KNOWN
 # cause instead of a bare traceback tail that reads like an UNDERTOW crash.
 ARJUN_UNHEALTHY_CRASH = "AttributeError: 'dict' object has no attribute 'status_code'"
+
+
+def _run_x8(get_urls: list[str], post_urls: list[str], names: list[str], outfile: Path,
+            timeout: int, engagement_root: Path, hosts: list[str]) -> ToolResult:
+    """Parameter brute force via x8 (Rust, actively maintained) -- preferred
+    over arjun 2.2.7: same chunked-comparison approach, but it handles the
+    non-2xx/redirect responses that crash arjun, and supports GET+POST cleanly.
+    Output uses the same line format as the arjun fallback so every downstream
+    reader (triage, attack_surface, verify/) works either way."""
+    if not runner.have("x8"):
+        return ToolResult(tool="x8", ran=False, error="not installed (cargo install x8)")
+    if not get_urls and not post_urls:
+        return ToolResult(tool="x8", ran=False, error="no in-scope URLs worth testing — x8 skipped")
+    timeout = runner.effective_timeout("x8", timeout)
+
+    work = outfile.parent
+    wordlist = work / ".param_wordlist.txt"
+    runner.write_lines(wordlist, list(dict.fromkeys(names + runner.read_lines(COMMON_PARAMS))))
+    url_file, json_tmp = work / ".x8_urls.txt", work / ".x8_native.json"
+
+    lines: list[str] = []
+    errors: list[str] = []
+    for method, urls in (("GET", get_urls), ("POST", post_urls)):
+        if not urls:
+            continue
+        runner.write_lines(url_file, urls)
+        json_tmp.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(
+                ["x8", "-u", str(url_file), "-w", str(wordlist), "-X", method,
+                 "-m", "200", "-W", "4", "-o", str(json_tmp), "-O", "json",
+                 "--disable-colors", "--disable-progress-bar"],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            runner.save_raw(engagement_root, f"x8_{method.lower()}.txt", proc.stdout, proc.stderr)
+            if proc.returncode != 0:
+                last = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+                errors.append(f"{method}: {last[-1][:120] if last else f'exit {proc.returncode}'}")
+        except subprocess.TimeoutExpired as exc:
+            runner.save_raw(engagement_root, f"x8_{method.lower()}.txt", exc.stdout or "", exc.stderr or "")
+            errors.append(f"{method}: timeout after {timeout}s")
+            continue
+        if json_tmp.exists():
+            try:
+                data = json.loads(json_tmp.read_text())
+            except ValueError:
+                errors.append(f"{method}: unreadable JSON")
+                continue
+            for entry in data if isinstance(data, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                url = entry.get("url")
+                params = [p.get("name") for p in entry.get("found_params") or []
+                          if isinstance(p, dict) and p.get("name")]
+                # x8 can follow redirects during its own comparison pass;
+                # never report under a URL this run didn't clear.
+                if url and params and filter_inscope_urls([url], hosts):
+                    tag = " [POST]" if method == "POST" else ""
+                    lines.append(f"{url}{tag} -> params: {', '.join(params)}")
+    for tmp in (wordlist, url_file, json_tmp):
+        tmp.unlink(missing_ok=True)
+
+    lines = list(dict.fromkeys(lines))
+    runner.write_lines(outfile, lines)
+    error = None
+    if errors:
+        error = f"{len(errors)} run(s) incomplete — {errors[0]}"
+    usable = lines or not errors
+    return ToolResult(tool="x8", ran=True, outfile=outfile if usable else None,
+                      lines=len(lines), error=error)
 
 
 def _run_arjun(get_urls: list[str], post_urls: list[str], names: list[str], outfile: Path,
@@ -401,18 +520,32 @@ def run_stage6b(inscope_domain_file: Path, engagement_root: Path, *, timeout: in
             used[host] = used.get(host, 0) + 1
             get_urls.append(url)
 
-    arjun_file = loot / "arjun.txt"
+    # Parameter brute force: prefer x8 (actively maintained, handles the
+    # 4xx/redirect responses that crash arjun 2.2.7); fall back to arjun on
+    # boxes that only have it. Rule 1: each tool writes its own named file.
+    x8_file, arjun_file = loot / "x8.txt", loot / "arjun.txt"
+    x8_file.unlink(missing_ok=True)
     arjun_file.unlink(missing_ok=True)  # never carry an earlier run's hits into triage
-    stage.add(_run_arjun(get_urls, post_urls, sorted({n for n, _ in found}), arjun_file, timeout, engagement_root, hosts))
+    brute_names = sorted({n for n, _ in found})
+    if runner.have("x8"):
+        brute_result = _run_x8(get_urls, post_urls, brute_names, x8_file,
+                               timeout, engagement_root, hosts)
+    elif runner.have("arjun"):
+        brute_result = _run_arjun(get_urls, post_urls, brute_names, arjun_file,
+                                  timeout, engagement_root, hosts)
+    else:
+        brute_result = ToolResult(tool="x8", ran=False,
+                                  error="neither x8 nor arjun installed (cargo install x8)")
+    stage.add(brute_result)
 
     triage = set(filter_inscope_urls(runner.read_lines(loot / "urls.txt"), hosts))
-    for line in runner.read_lines(arjun_file):
+    for line in runner.read_lines(brute_result.outfile) if brute_result.outfile else []:
         url, _, params = line.partition(" -> params: ")
         triage.add(_with_params(url.removesuffix(" [POST]"), params.split(", ")))
     for (name, source), where in found.items():
         # openapi-declared params are app-declared exactly like form fields
         # are, so they earn the same direct gf triage rather than waiting on
-        # an arjun hit to surface them.
+        # a brute-force hit to surface them.
         if source in ("form", "openapi") and filter_inscope_urls([where], hosts):
             triage.add(_with_params(where, [name]))
 

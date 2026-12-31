@@ -61,16 +61,17 @@ def _load_endpoints(loot_dir: Path, hosts: list[str]) -> list[dict]:
         seen.add(key)
         out.append({"url": url, "method": method, "params": [param], "source": source})
 
-    arjun_file = loot_dir / "arjun.txt"
-    for line in runner.read_lines(arjun_file):
-        url_part, sep, rest = line.partition(" -> params: ")
-        if not sep:
-            continue
-        method = "POST" if url_part.endswith(" [POST]") else "GET"
-        url = (url_part[: -len(" [POST]")] if method == "POST" else url_part).strip()
-        for p in (x.strip() for x in rest.split(",")):
-            if p:
-                add(url, method, p, "arjun.txt")
+    for brute_name in ("x8.txt", "arjun.txt"):
+        brute_file = loot_dir / brute_name
+        for line in runner.read_lines(brute_file):
+            url_part, sep, rest = line.partition(" -> params: ")
+            if not sep:
+                continue
+            method = "POST" if url_part.endswith(" [POST]") else "GET"
+            url = (url_part[: -len(" [POST]")] if method == "POST" else url_part).strip()
+            for p in (x.strip() for x in rest.split(",")):
+                if p:
+                    add(url, method, p, brute_name)
 
     params_file = loot_dir / "params.txt"
     for line in runner.read_lines(params_file):

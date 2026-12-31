@@ -6,7 +6,7 @@ repository. Read before modifying the pipeline.
 ## Tool name
 
 **UNDERTOW.** The CLI is `undertow` (`prog="undertow"` in `undertow.py`, ASCII banner,
-v0.1.0).
+v1.6).
 
 ## Project overview
 
@@ -37,14 +37,20 @@ below are still the authoritative spec the code was built to match:
 - `undertow.py` — CLI entrypoint (`undertow`). `--check-tools`/`--install` (Stage 0),
   plus `run_pipeline()` which chains all 11 stage modules sequentially. A real run
   auto-creates the engagement folder (named `{client_name}_{YYYYMMDD}` when
-  `-C/--client-name` is given, else the bare target) and populates it in the same
-  command — no separate `-D` pre-step.
+  `-C/--client-name` is given, else the bare target) under the dedicated
+  `engagements/` root and populates it in the same command — no separate `-D`
+  pre-step.
 - `dashboard.py` — local web control surface for the same CLI (`python3
   dashboard.py [target] [-C name] [--port 8000] [--bind ADDR]`). See its own
   section below.
 - `modules/` — one module per pipeline stage, all real code:
   - `setup.py` — engagement directory scaffold (`create_engagement()`, called inline
-    at the start of a run)
+    at the start of a run; resolves relative names under `config.engagements_dir()`)
+  - `config.py` — token config loader (`.undertow.config`, keeps secrets out of
+    shell history/`ps`) plus `engagements_dir()`, the single source of truth for
+    the dedicated engagements root: `UNDERTOW_ENGAGEMENTS_DIR` env var wins, then
+    `ENGAGEMENTS_DIR` in `.undertow.config`, then `engagements/` next to
+    `undertow.py` — never the CWD
   - `toolcheck.py` — Stage 0 tool registry + installer (covers every tool across all
     11 stages, including the cloned-deps pattern `_install_cloned_py_tool()`); also
     import-checks + auto-pip-installs the repo's own `requirements.txt`
@@ -105,12 +111,24 @@ below are still the authoritative spec the code was built to match:
   excludes an approved host; earlier Stage 9 outputs move to `previous/`.
 - `undertow <target> -MD <domain> --recon-only` — Stages 1-8, then grading and
   report; Stage 9 is recorded as not run. `--scan` can follow it.
+- `undertow <target> ... --verify [--verify-cookie COOKIE] [--verify-header
+  'Name: Value'] [--verify-slow]` — opt-in ACTIVE testing: after the pipeline
+  (or `--recon-only` / `--scan`) `modules/verification.py` runs every
+  `verify/<class>.py` against the engagement folder as its own subprocess
+  (xss with `--stored`, sqli/rce with `--no-time` unless `--verify-slow`;
+  `--verify-cookie`/`--verify-header` handed to the classes that accept auth
+  — xss/idor/debug_logic/graphapi), then re-renders `report.html` so the
+  Active Verification tab is populated. Off by default — the default run
+  still never fires exploit payloads (rule 5); the verify sub-flags require
+  `--verify`.
 - `pip3 install -r requirements.txt`
 - No tests/lint/CI exist yet.
 - **Directory scaffold is no longer a separate manual step.** The old `-D <name>`
   pre-step is gone. Running the tool against a target auto-creates the engagement
-  folder (named for the target) and populates everything inside it in the same run —
-  scaffold-then-populate, one command.
+  folder (named for the target) under `engagements/` and populates everything
+  inside it in the same run — scaffold-then-populate, one command. `--scan` and
+  the dashboard still find folders created before the dedicated root existed
+  (legacy folders directly in the repo root).
 - **Scope input flags**:
   - `-S <path>` — `scope.txt` (IP/CIDR)
   - `-WS <path>` — `web_scope.txt` (FQDN suffix)
@@ -248,6 +266,12 @@ below are still the authoritative spec the code was built to match:
 
 ## Run integrity
 
+- **Every engagement folder lives under the dedicated `engagements/` root**
+  (`modules/config.py::engagements_dir()`: `UNDERTOW_ENGAGEMENTS_DIR` env var
+  wins, then `ENGAGEMENTS_DIR` in `.undertow.config`, then `engagements/`
+  next to `undertow.py` — never the CWD, so runs from anywhere land in the
+  same place). `--scan` and the dashboard also search the repo root for
+  folders created before the dedicated root existed (legacy).
 - A full run first moves the earlier run's result folders to `previous/<ts>/`.
 - `run_status.json` records every skipped/failed/partial tool; the dashboard
   lists them.
@@ -336,11 +360,20 @@ nothing sensitive is left behind when done.
 
 `modules/parameters.py`, after JS analysis. Names are collected from URL query
 strings, HTML forms, JavaScript and OpenAPI/Swagger schemas into
-`Loot/params.txt`; arjun then brute-forces at most 100 URLs per host in
-batches of 10 (GET, plus POST only for POST-form actions), with
-`--disable-redirects`. Static files and logout/delete-style paths are never
-brute-forced. Wordlist: collected names + `wordlists/params.txt`. gf triage
-moved here from Stage 5.
+`Loot/params.txt`; then parameter brute force runs at most 100 URLs per host
+(GET, plus POST only for POST-form actions): **x8 is preferred** (Rust,
+actively maintained, handles non-2xx/redirect targets cleanly, GET+POST),
+with **arjun kept as fallback** when x8 is missing. Rule 1 applies: x8 writes
+`Loot/x8.txt`, arjun writes `Loot/arjun.txt` (same line format
+`URL [ [POST]] -> params: a, b`); every reader (`attack_surface.py`,
+`report/generator_v2.py`, `verify/common.load_candidates`) reads both.
+Static files and logout/delete-style paths are never brute-forced. Wordlist:
+collected names + `wordlists/params.txt`. gf triage moved here from Stage 5.
+`JS-collected parameter names are attributed to the page that loads the JS`
+(`<script src>` mapped to owning page in `collect()`) — the JS file URL itself
+is only the fallback target when no crawled page referenced it (probing
+`campaign.js?ref=` instead of `/campaign?ref=` was a real coverage bug for
+DOM XSS: Northstar V-010/V-012).
 
 **2026-12-30 discovery-coverage fixes (Northstar testbed validation)**:
 - Stage 5's `Loot/urls.txt` merge is the load-bearing URL pool for this stage —
@@ -375,6 +408,33 @@ moved here from Stage 5.
   like an UNDERTOW crash (which is exactly how it was first misread). Live
   triggers on the testbed: `/oauth/authorize` (bare path is a 400) and the
   POST `/contact` form (400-class answer to a body of random params).
+  Now the fallback path only — x8 replaced arjun as the default brute-forcer
+  (added to toolcheck as a `cargo` installer, `~/.cargo/bin` added to PATH).
+  Validated on the testbed: x8 found params on `/api/v1/fetch` (the URL that
+  crashes arjun), found GET+POST params on login forms, 25 hit-lines in
+  `Loot/x8.txt`, candidates coverage identical (105 vs 103).
+- **Stage 5 merged-pool filter (real bug, found via Northstar rerun)**: the
+  `Loot/urls.txt` merge applied no filter at all, so `gau` on `127.0.0.1`
+  returned 104,842 lines of public-archive noise (95k URLs on `:80` + mojibake
+  non-URL text) that passed the host-only scope check and flooded
+  `params.txt` (2,751 junk lines), `vuln_candidates/xss.txt` (39k lines), and
+  the verify/ candidate pool (104 → 10,154 candidates, starving the default
+  150 cap so every real endpoint sat past the cut). Fixed with
+  `web_discovery._filter_live_pool()`: the merged pool is now URL-validated,
+  scope-filtered, and restricted to (host, port) combos actually confirmed
+  reachable by `resolve_base_url` (a host that answered on a standard port
+  keeps 80/443; one that only answered on a non-standard `--extra-ports` port
+  keeps just that port). Raw per-tool files stay raw (Rule 1); only the merge
+  is filtered. Pool went 105,024 → 161 URLs, xss candidates back to 105.
+- **JS-collected params attributed to the page that loads the script**: the
+  `[js]` source recorded the JS file URL itself (`ref [js] .../campaign.js`),
+  so `verify/common.load_candidates` probed `/static/js/campaign.js?ref=` — a
+  URL that never reflects and isn't the sink. `parameters._Page` now captures
+  `<script src>`, `collect()` maps normalized JS URL → referring page(s), and
+  JS params are attributed to each owner page (fallback to the JS URL only
+  when no crawled page referenced it). On the testbed: `ref`/`ts`/`return` now
+  point at `/campaign` (which loads `campaign.js?ver=1.0.0`), making DOM XSS
+  V-010/V-012 reachable as real candidates.
 
 ## Stage 6c — Attack Surface Mapping (added 2026-12-30)
 
@@ -428,10 +488,11 @@ than skipped outright, per the explicit design choice to add it.
   write — all four classified correctly, including telling the checked
   handler apart from the unchecked one.
 - **API endpoint inventory + anonymous-access probe (new active check,
-  explicitly scoped)**: every (path, method) pair from `Loot/arjun.txt` +
-  `Loot/params.txt`, deduped, capped at 75. **GET only** — a POST endpoint
-  is never anonymously probed here (arjun only confirms a *parameter name*
-  exists for a POST action, never a safe request body to send, and some
+  explicitly scoped)**: every (path, method) pair from `Loot/x8.txt` (or
+  `Loot/arjun.txt`) + `Loot/params.txt`, deduped, capped at 75. **GET only** —
+  a POST endpoint is never anonymously probed here (parameter brute-force
+  only confirms a *parameter name* exists for a POST action, never a safe
+  request body to send, and some
   POST actions aren't idempotent); POST rows are recorded as `not_tested`
   with that reason stated, same honesty-over-guessing discipline as every
   other stage. Logout/delete-style paths (`parameters.RISKY_PATH_RE`, the
@@ -657,8 +718,11 @@ findings are unaffected. Not worth a second full semgrep invocation with
 `verify/` holds standalone, explicitly-invoked scripts that send real payloads
 to prove a `Loot/vuln_candidates/` entry is actually exploitable, pointed by
 hand at an already-completed engagement folder (`python3 verify/xss.py
-<engagement_folder>`). This is **not** part of `run_pipeline()` and
-`modules/grading.py` never calls into it.
+<engagement_folder>`). This is **not** part of the default pipeline and
+`modules/grading.py` never calls into it. The only in-pipeline integration is
+the opt-in `undertow --verify` flag (`modules/verification.py`), which runs
+every verifier as its own subprocess after grading and re-renders the report —
+still off by default, so rule 5 is unchanged.
 
 **Why this doesn't contradict absolute rule 5.** Rule 5 says gf-matched
 candidates are manual-verification-only and never auto-exploited — that rule
@@ -677,7 +741,7 @@ client target.
   re-check (`INSCOPE_domain.txt`, re-verified per candidate regardless of
   which upstream file it came from — never assume a candidate file already
   enforced scope), `load_candidates()` (merges `Loot/vuln_candidates/<class>.txt`
-  + `Loot/arjun.txt` + `Loot/params.txt`, deduped, each tagged by source for
+  + `Loot/x8.txt` / `Loot/arjun.txt` + `Loot/params.txt`, deduped, each tagged by source for
   confidence triage), and `set_param()`/`random_marker()` URL helpers.
 - `verify/xss.py` — first vuln class. Two-stage per candidate: (1) a single
   request with a marker + 8 tagged probe characters (`< > " ' \` / ( )`)
@@ -689,9 +753,42 @@ client target.
   warrant it, a battery of 15 filter-bypass payloads + 15 event-handler
   payloads (plus a small JS-string-specific set using the unicode-escape and
   trailing-backslash techniques) is sent, each checked for exact,
-  marker-bounded reflection. Output: `Loot/xss_verification.txt` + `.json`
-  in the target engagement folder, plus `Loot/xss_screenshots/` for
-  confirmed GET findings (see browser confirmation below).
+  marker-bounded reflection. Output: `Loot/verification/xss/xss_verification.txt`
+  + `.json` + one overview `all_findings.html` (screenshots embedded, parameter,
+  one-click PoC URL per finding), plus per-finding folders under
+  `Loot/verification/xss/NNN_<host>_<param>/` (poc.html + screenshot.png) —
+  the old `Loot/xss_verification.*` root location is legacy, readers fall back
+  to it (`report/generator_v2._xss_verification`, `dashboard._verification_json`).
+  **2026-12-30 additions** (Northstar testbed validation, 10/11 seeded XSS
+  vulns confirmed, only V-009 stored/auth-gated missing):
+  - **Non-HTML reflection is NOT confirmed XSS**: `probe_candidate` now records
+    the response `Content-Type`; a raw reflection into `application/json` /
+    `text/plain` etc. is downgraded to `needs_manual_review` (`json_body`/
+    `non_html_body` context + `note`) and never mutation-confirmed nor DOM-tested
+    — browsers don't execute it on direct navigation. This killed the false
+    positives on the Northstar JSON API endpoints (`/api/v1/search`, `/users`,
+    `/articles`, `/fetch`, `/email/preview` were being flagged confirmed before).
+  - **DOM XSS tier** (`DomBrowser` + `dom_test_param` + `run_dom_hash_pass`):
+    one shared headless-Chromium session (eager load) tests every unconfirmed
+    GET candidate with DOM payloads carrying a random marker in `alert(marker)`
+    (`<img onerror>`, `<svg onload>`, `<script>`), and a fragment pass puts the
+    payload in `#hash` on discovered HTML pages (a fragment never reaches the
+    server, so no query candidate can represent it). Confirms only when the
+    marker alert actually fires; `evidence_name` is `dom_exec` / `dom_hash`,
+    screenshot captured from the same page. `--no-dom` skips it.
+  - **Stored XSS tier** (opt-in `--stored`, with `--cookie COOKIE` / `--header
+    'Name: Value'` for auth-gated pages): crawls discovered pages with the
+    supplied session (auth-ish seeds first — login/portal/account/support),
+    parses POST forms (never login forms with password fields — could lock
+    accounts; never logout/delete links), prioritizes content/support forms and
+    free-text carrier fields, submits marker payloads, then re-fetches the form
+    page + same-area pages (+ bounded sample) looking for the payload rendered
+    unescaped in HTML. Confirmed findings get `evidence_name: stored`,
+    `rendered_at`, browser confirmation via a cookie-bearing DomBrowser session
+    (CDP headers + per-origin cookie injection), screenshot, PoC page iframing
+    the rendering page. On Northstar this confirms V-009 (`POST /portal/support`
+    `message`, authenticated with `--cookie northstar_auth=demo.customer`).
+  - `--cookie`/`--header` also apply to the main probing session (authed GETs).
   **"Confirmed" requires verified mutation evidence, never the char-probe
   verdict alone** (`classify_confirmed()`): the per-character probe only
   proves individual characters pass raw, not that an assembled, recognizable
@@ -749,8 +846,11 @@ client target.
   invocation pattern (`python3 verify/sqli.py <engagement_folder>`), same
   `common.py` engine (`load_candidates(root, "sqli", hosts)`, `set_param`,
   scope re-check per request), same output convention
-  (`Loot/sqli_verification.txt` + `.json`, same row shape as XSS plus
-  technique / db_engine_guess / timing_delta_s). Three escalation tiers per
+  (`Loot/verification/sqli/sqli_verification.txt` + `.json` +
+  `all_findings.html` overview, per-finding folders under
+  `Loot/verification/sqli/NNN_*`; legacy `Loot/sqli_verification.*` still
+  read as fallback — same layout move xss.py got). Same row shape as XSS
+  plus technique / db_engine_guess / timing_delta_s. Three escalation tiers per
   candidate, cheapest and lowest-noise first — never a blind payload dump —
   and read-only by design (no UNION extraction, no stacked writes):
   - Tier 1 error-based: five single-char breakout probes (', ", `, ), \)
@@ -760,7 +860,8 @@ client target.
     SQLite + engine-unidentifiable generic text) that the clean baseline
     never showed and that isn't our own payload echoed back. Confirmed only
     when the identical probe reproduces the signature on a second request
-    AND a non-quote control (base + "!") stays clean — so a one-off app crash
+    AND a benign control (base + " ", SQL-neutral in both quoted and numeric
+    context — see the 2026-12-30 control fix below) stays clean — so a one-off app crash
     or a generic errors-on-anything page can't confirm. The classic `''`
     "repair" is sent too but is supporting info only, never a gate
     (**design trap avoided**: on genuinely vulnerable string-context
@@ -853,6 +954,26 @@ client target.
   full dialect label for context. Re-tested after the fix: the numeric
   endpoint now confirms correctly, and the original quoted-context `/time`
   endpoint still confirms too (no regression).
+- **Northstar SQLi verification results (2026-12-30)**: **4/4 seeded SQLi
+  vulns confirmed**, 105 candidates tested, 0 errors — V-001
+  `GET /news/article?id=`, V-002 `GET /api/v1/users?id=`, V-003
+  `GET /api/v1/articles?id=`, V-004 `POST /portal/login.php` `username`
+  (error tier, sqlite engine guess; POST candidate comes from the new x8
+  pool). Run with `--no-time` (tier 3 is hours across a 105-candidate pool;
+  all four seeded vulns are error/boolean-detectable). `--max-candidates`
+  default raised 50 → 150 (V-004 sat at position 76 and was being cut).
+  Outputs moved to `Loot/verification/sqli/` (`sqli_verification.json/.txt`
+  + combined `all_findings.html` with screenshot/param/one-click PoC URL),
+  readers fall back to the legacy `Loot/` path.
+- **Tier-1 control false-negative fix (found on the Northstar run)**: the
+  non-quote control probe appended `"!"` — in a numeric-context param
+  (`WHERE id = 1!`) that is itself an SQL syntax error, so the control
+  produced the same sqlite signature as the quote probe and tier 1 refused
+  to confirm (V-001–V-003 fell through to tier 2 boolean, still confirmed,
+  just unnecessarily late). `NONQUOTE_CONTROL` is now a trailing space
+  (SQL-neutral in both quoted and numeric context): all 4 confirm at tier 1
+  (error-based, engine=sqlite). The gate still catches a page that
+  DB-errors on any input at all (whitespace errors too).
 - **Per-finding PoC folders + standalone PoC HTML (added 2026-12-30)**:
   every CONFIRMED finding (both `xss.py` and `sqli.py`) now also gets its
   own folder, `Loot/verification/<vclass>/<NNN>_<host>_<param>/`
@@ -937,34 +1058,259 @@ client target.
   design. The Active Verification tab in `report.html` was then re-rendered
   via a direct `render_report_v2()` call (not `--scan`, which would re-run
   Stage 9's active checks).
-- **Placeholder scripts for the remaining classes (added 2026-12-30)**:
-  `verify/{lfi,ssrf,redirect,idor,rce,ssti,debug_logic,graphapi}.py` all
-  exist with the same invocation shape (`python3 verify/<class>.py
-  <engagement_folder>`), the authorization banner, scope-gated candidate
-  enumeration via `common.load_candidates`, and per-class
-  `Loot/<class>_verification.txt/.json` outputs recording every candidate
-  with verdict `"not_implemented"` — they send NO payloads yet. Each
-  docstring sketches that class's planned confirmation discipline (lfi:
-  alias-aware traversal with control requests + known-file signatures; ssrf:
-  in-scope-loopback fetches with canned-content confirmation; redirect:
-  parsed marker-Location only, DOM → manual; idor: unauthenticated
-  object-swap with distinct-content confirmation, authenticated IDOR as a
-  manual two-account checklist since the tool holds no credentials; rce:
-  delay-canary + marker-echo, strictly non-destructive; ssti: knowledge.py
-  engine-matrix canaries confirmed on the evaluated result; graphapi:
-  introspection + anonymous per-type queries, DoS-shaped depth/batching
-  deliberately excluded). graphapi.py has no gf pattern (its candidates
-  come from the arjun/params pools, filtered to GraphQL-looking URLs) —
-  live-tested: it correctly picked up exactly the testbed's `/graphql`.
-  All eight were run against the live Northstar engagement to prove the
-  per-class candidate pools enumerate correctly (LFI 104, SSRF/redirect/
-  idor/rce/debug_logic 103 each, SSTI 104, graphapi 1).
-- Still to build: the actual verification logic inside those placeholders,
-  POST-finding browser confirmation (current `browser_verify()` is
-  GET-only — a POST PoC can't be replayed by a plain page navigation), and
-  no grading.py integration yet (the JSON output is shaped for that, but a
-  human still reviews `verify/`'s own output before anything becomes a
-  reported finding).
+- **Northstar XSS verification results — second cycle (2026-12-30, after the
+  pool filter + JS→page fix + DOM/stored tiers + content-type fix)**:
+  **14 confirmed of 107 tested (12 browser-confirmed), 0 errors** —
+  V-005 `/search?q=`, V-006 `/track?tracking=`, V-007 POST `/portal/login.php`
+  `username`, V-008 POST `/admin/login.php` `username`, V-010 `/campaign?ref=`
+  (`dom_exec`), V-011 `/campaign#hash` (`dom_hash`), V-012 `/campaign?ts=`
+  (`dom_exec`), V-013 `/oauth/callback` 3 params, V-014 `/marketing/preview`
+  both params, and **V-009 stored XSS** (`POST /portal/support` `message`,
+  `evidence_name: stored`, browser-confirmed via `--cookie
+  northstar_auth=demo.customer --stored`); plus a bonus browser-confirmed
+  reflected finding on `/oauth/authorize` `state`. **10/11 seeded XSS vulns
+  confirmed** (all executable ones V-005–V-014); the designed negative
+  control `POST /wp-login.php` was correctly NOT confirmed. V-015
+  (`/api/v1/search?q=`) and the other `/api/v1/*` JSON endpoints are now
+  `needs_manual_review` (`json_body`, not confirmed) — reflection into
+  `application/json` (and the XML `/feed`) is not executable on navigation,
+  so it is no longer reported as XSS (see "Non-HTML reflection is NOT
+  confirmed XSS" above). `verify/xss.py` outputs now live under
+  `Loot/verification/xss/` (`xss_verification.json/.txt`, `all_findings.html`
+  overview with embedded screenshots + one-click PoC URLs + links to the
+  per-finding `poc.html` folders); report/dashboard readers fall back to the
+  legacy `Loot/` location.
+- `verify/lfi.py` — LFI / path-traversal verification (implemented
+  2026-12-30). Per scope-gated candidate: a benign control request (random
+  non-existent filename) establishes the "no hit" baseline (a known-file
+  signature already present in the control response is `needs_manual_review`
+  — soft-404 guard); then an 11-payload read-only traversal ladder
+  (deep/mid/shallow `../`, absolute `/etc/passwd`, Windows backslash/slash
+  win.ini, `....//` normalization bypass, URL-encoded single/double forms,
+  `/etc/hosts`, NUL suffix) is sent one payload at a time. A hit requires a
+  distinctive known-file signature in the response (structural multi-line
+  /etc/passwd format, win.ini `[fonts]`+`[extensions]`, boot.ini,
+  /etc/hosts localhost line, shadow hash lines) AND reproducibility on an
+  identical second request — never a bare 200 or a generic error page.
+  Synthetic `=FUZZ` placeholder params (Stage 6b's gf-triage URL
+  construction, e.g. `?name=FUZZ&page=FUZZ&...`) are dropped from the probe
+  URL so an app that prioritises an earlier alias can't resolve "FUZZ"
+  instead of the payload (exactly what shadowed
+  `/api/v1/files?name=FUZZ&page=...` on Northstar). Output:
+  `Loot/verification/lfi/lfi_verification.json/.txt` + `all_findings.html`
+  + per-finding folders (`poc.html` + screenshot via
+  `common.browser_screenshot`); the report has a matching LFI block on the
+  Active Verification tab and the dashboard lists it (legacy
+  `Loot/lfi_verification.json` fallback). **Northstar results: 23 confirmed
+  findings across 3/3 seeded LFI endpoints** — V-018 `/api/v1/files`
+  9 aliases, V-019 `/download` 9 aliases, V-020 `/view` 5 aliases — 104
+  candidates tested, 0 false positives.
+- `verify/ssrf.py` — SSRF verification (implemented 2026-12-30). Per
+  scope-gated candidate: a benign control request (unresolvable external
+  URL) establishes the "no hit" baseline (a metadata-like signature already
+  in the control response is `needs_manual_review` — always-fetches-
+  something guard); then a read-only fetch payload ladder — AWS IMDS
+  `http://169.254.169.254/latest/meta-data/`, GCP metadata
+  `http://metadata.google.internal/computeMetadata/v1/`, loopback
+  `http://127.0.0.1/` and `http://localhost/`. POST candidates are sent
+  form-encoded first and as a JSON body second (JSON-only fetch/webhook
+  APIs). **Confirmed only on a distinctive cloud-metadata content signature**
+  in the response (AWS AccessKeyId/SecretAccessKey/AWS-HMAC, ami-id/
+  instance-id, IAM security-credentials; GCP computeMetadata + a GCP content
+  key like project-id/serviceAccounts), checked after stripping our own
+  payload echo (the GCP probe URL itself contains "computeMetadata" —
+  echoing pages false-positived before the echo-scrub + stricter GCP key
+  requirement) and after HTML-entity-unescaping (XML feed relays). Loopback
+  probes returning an HTML document the control response did not are
+  `needs_manual_review` (internal-fetch hint, not metadata-grade proof).
+  Synthetic `=FUZZ` placeholder params are dropped from the probe URL (same
+  shadowing fix as lfi.py). Output: `Loot/verification/ssrf/
+  ssrf_verification.json/.txt` + `all_findings.html` + per-finding folders
+  (`poc.html` + screenshot via `common.browser_screenshot`); report has an
+  SSRF block on the Active Verification tab; dashboard lists it.
+  **Northstar results: 19 confirmed findings across 3/3 seeded SSRF
+  endpoints** — V-021 `/api/v1/fetch` 9 aliases (GET, aws_metadata), V-023
+  `/feed` 9 aliases (GET, aws_metadata; metadata body inside XML relay is
+  HTML-entity-escaped and detected after unescaping), V-022 `POST
+  /api/v1/webhooks` `url` (form-encoded POST; validation response carries
+  the metadata body) — 107 candidates tested, 0 false positives.
+- `verify/ssti.py` — SSTI verification (implemented 2026-12-30). Per
+  scope-gated candidate: a benign control request establishes the "no hit"
+  baseline; then four engine-syntax evaluation canaries, one at a time
+  (read-only): `{{A*B}}` (Jinja2/Twig), `${A*B}` (FreeMarker/EL),
+  `<%= A*B %>` (ERB/EJS), `#{A*B}` (Ruby/Thymeleaf), where A/B are fresh
+  random two-digit numbers and the expected product must appear as a
+  standalone number (never a payload reflection or error text). **Confirmed
+  only when two independent random arithmetic expressions in the same syntax
+  both evaluate** (catches coincidence); Jinja2/Twig confirmations also
+  probe `{{7*'7'}} -> 7777777` to fingerprint Python/Jinja2 semantics.
+  Synthetic `=FUZZ` placeholders dropped from the probe URL (a
+  `template=FUZZ` placeholder would otherwise suppress the `{{name}}`
+  substitution path). Output: `Loot/verification/ssti/ssti_verification.json/.txt`
+  + `all_findings.html` + per-finding folders; report has an SSTI block on
+  the Active Verification tab; dashboard lists it. **Northstar results: 4
+  confirmed findings across 2/2 seeded SSTI endpoints** — V-016
+  `/marketing/preview` (`template` + `name`), V-017 `/api/v1/email/preview`
+  (`template` + `name`) — engine hint Jinja2; 111 candidates tested, 0 false
+  positives.
+- `verify/redirect.py` — open-redirect verification (implemented 2026-12-30).
+  Server-side pass: per scope-gated candidate a benign control request, then
+  a payload ladder (`https://utw-redirect-<rand>.invalid/...`,
+  scheme-relative `//host`, backslash form) sent with redirects NOT followed;
+  confirmed only when the response is a 3xx whose parsed `Location` hostname
+  is exactly the random marker host, reproduced on an identical second
+  request (never a bare "body contains the value"). If the Location also
+  carries an OAuth `code=` query value it is recorded (`oauth_code`) —
+  redirect_uri bypass leaking an authorization code is the more severe case.
+  DOM pass (shared headless-Chromium session): for GET candidates with a
+  redirect-ish param name (url/next/return/redirect_uri/dest/...) that the
+  server-side pass did not confirm, loads the page with an in-scope unique
+  marker path and confirms when the page auto-navigates or a
+  clicked anchor/onclick element navigates the browser to the marker path
+  (path-only check — the marker also sits in the query of the loaded URL,
+  which false-positived the first version). Output:
+  `Loot/verification/redirect/redirect_verification.json/.txt` +
+  `all_findings.html` + per-finding folders; report has an Open redirect
+  block on the Active Verification tab; dashboard lists it. **Northstar
+  results: 3 confirmed findings across 3/3 seeded redirect vulns** — V-024
+  `GET /redirect` `url` (http_redirect), V-025
+  `GET /oauth/authorize` `redirect_uri` (http_redirect + OAuth code leaked
+  in Location), V-026 `GET /campaign` `return` (dom_location_click) — 107
+  candidates tested, 0 false positives.
+- **OpenAPI POST-endpoint harvest (Stage 6b, 2026-12-30)**: OpenAPI paths
+  declaring POST/PUT/PATCH operations now join the POST brute-force list
+  (`posts`), so x8 probes their body parameters — previously only GET
+  endpoints/query params were harvested and POST-only endpoints like
+  `/api/v1/webhooks` (body param `url`) were invisible to every candidate
+  pool (missed V-022 until this). Validated: x8 POST on `/api/v1/webhooks`
+  finds `url` (`Loot/x8.txt` gains the `[POST]` line).
+- `verify/idor.py` — IDOR / broken-access-control verification (implemented
+  2026-12-30). Three tiers:
+  1. **Unauthenticated endpoint exposure**: every GET endpoint from the idor
+     candidate pool + Stage 6c's `api_endpoints.json` rows not marked
+     auth-required is fetched with no credentials; confirms only on a
+     sensitive structured-data signature — JSON credential fields
+     (password/api_token/reset_token/secret/...), JSON email+identity
+     records, or a CSV export with credential columns + data rows (shipments
+     CSV without credential columns correctly does NOT confirm).
+  2. **Unauthenticated object-reference swap / selector values**: object-ish
+     params (`id/user/account/customer/tracking/email/...`) are probed with
+     values harvested into a pool from the JSON responses above; confirms
+     only when ≥2 distinct values return distinct records containing
+     sensitive fields (never just a 200). Selector params
+     (`report/type/view/format/...`) use a small value ladder (report=users).
+     FUZZ placeholders dropped (shadowing fix shared with the other tools).
+  3. **Authenticated object swap** (only with operator-supplied
+     `--cookie`/`--header`, same mechanism as xss.py's stored pass): an
+     authenticated crawl of the URL pool (auth-ish seeds first —
+     `/portal`, `/admin`, ...) discovers parameterized in-scope auth links
+     with their real self-object values (`/portal/invoice?id=1042`, ...).
+     Each is fetched as baseline, then the object ref is swapped for other
+     pooled values. CONFIRMS cross-owner access only with an ownership
+     proof: (a) identity markers (emails / "customer #<id>" refs) in the
+     swapped response disjoint from the self baseline, or (b) the swapped
+     identifier is absent from the authenticated self listing (same path
+     without the param) yet its detail request returns a record containing
+     it. Swapped-distinct-200 without proof → `needs_manual_review`
+     (two-account verification), never confirmed. Not-found pages are
+     skipped (the full response body is checked — a truncated-head check
+     let "No invoice found" pages false-confirm once). Caveat: the
+     authenticated tier assumes the supplied session is an unprivileged
+     end-user account; a privileged session's cross-object access may be
+     authorized.
+  Output: `Loot/verification/idor/idor_verification.json/.txt` +
+  `all_findings.html` + per-finding `poc.html`; report has an IDOR block on
+  the Active Verification tab; dashboard lists it. **Northstar results: 10
+  confirmed findings across 6/10 seeded broken-access-control vulns**
+  (V-027 invoice, V-028 profile, V-029 shipments — authenticated
+  cross-identity; V-030 users listing + id-swap, V-031 export CSV, V-034
+  reset-tokens endpoint + 3 alias params — unauthenticated; 24 rows, 0
+  false positives). V-032/V-033 are admin-via-weak-static-cookie (auth
+  weakness, V-047), V-035 is graphapi.py's class, V-036 WP user enumeration.
+- `verify/rce.py` — command-injection / RCE verification (implemented
+  2026-12-30). Strictly non-destructive read-only canaries (no rm/writes).
+  Per candidate: control request, then fast marker-output probes — shell
+  separators (`utw; echo …`, `utw|echo …`, `utw&&echo …`, `$(echo …)`,
+  `` `echo …` ``, newline) — where the marker is NOT present in the payload
+  literally: it is built in-shell by quoting the token as two adjacent
+  single-quoted words (`'utwAB''CDxxxx'` → shell concatenates to
+  `utwABCDxxxx`), so pages that echo/split our input (SQL error messages
+  quoting the token, JSON-escaped echoes, the testbed's `/console`
+  "Unsupported command: <input>" echo) can never false-positive; payload
+  echo is scrubbed as defence in depth. Confirmation repeats with a second
+  fresh marker. Then delay-based canaries (`sleep N` in the same templates,
+  skipped with --no-time): >= 90% requested delay AND >= 2x slower than the
+  zero-delay control across --time-repeats samples (same discipline as
+  sqli.py's time tier). Output: `Loot/verification/rce/rce_verification.json/.txt`
+  + `all_findings.html` + per-finding folders; report has an RCE block on
+  the Active Verification tab; dashboard lists it. **Northstar results: 0
+  confirmed of 106 candidates** — correct negative: the testbed has no real
+  RCE (its `/console?cmd=` is a simulated diagnostics console that echoes
+  unknown commands; echo-scrub + shell-split markers correctly keep it
+  `no_signal`). Positive/negative paths validated against a synthetic local
+  server (marker-output endpoint with payload echo, sleep-only endpoint,
+  safe echo endpoint — marker/time confirmed on the first two, negative on
+  the third).
+- `verify/debug_logic.py` — debug-surface / logic-flaw verification
+  (implemented 2026-12-30). Two parts:
+  1. **Debug-surface scan**: every debug-style URL already in `Loot/urls.txt`
+     (actuator/console/debug/pprof/server-status/metrics/health/phpinfo/
+     profiler/...) plus a small curated manifest of standard debug endpoints
+     (`DEBUG_MANIFEST`, covers `/debug/pprof/` which the crawl wordlist
+     missed) is fetched. CONFIRMED only on verifiably internal data (never a
+     bare 200): stack traces / Java heap dumps (HPROF) / thread dumps,
+     env-variable & config secret dumps (KEY=VALUE lines or JSON env keys
+     like DB_PASSWORD/AWS_SECRET_ACCESS_KEY), internal Java class/handler
+     names, RFC1918 addresses/internal endpoints, Prometheus metrics, Apache
+     server-status, Go pprof index/cmdline/profile data, request traces
+     exposing Authorization/Cookie headers. Reachable-without-internal-data
+     200s are recorded as `reachable_no_internal_data` (classify, don't
+     exploit); 401/403 as `restricted`.
+  2. **Debug-parameter candidates**: candidates with debug-ish param names
+     (cmd/command/action/query/trace/...) are probed with a benign value
+     ladder (env/info/status/version/help/debug/config/list); a console
+     `cmd=env` env dump is confirmed on the same internal-data signature.
+  Output: `Loot/verification/debug_logic/debug_logic_verification.json/.txt`
+  + `all_findings.html` + per-finding folders; report + dashboard updated.
+  **Northstar results: 18 confirmed debug surfaces** (actuator env/
+  heapdump/beans/mappings/threaddump/configprops/health/httptrace/trace,
+  `/metrics`, `/server-status`, phpinfo pages, pprof index/cmdline/
+  goroutine/heap, `/console?cmd=env` env dump), 10 reachable-but-empty
+  recorded, 0 false positives.
+- `verify/graphapi.py` — GraphQL API abuse verification (implemented
+  2026-12-30). Discovery: GraphQL-looking endpoints from the recon pool
+  (`load_candidates(..., "graphapi")` + graphql/graphiql URLs in `urls.txt`,
+  deduped to endpoints). Introspection: a `__schema` query per endpoint —
+  confirmed only when a real schema comes back (`data.__schema.types` with
+  named types and >=1 OBJECT type carrying fields), never on error-shaped
+  JSON. Unauthorized data queries: for each root query field the schema
+  declares (`users`/`shipments`/`articles`/...), a query selecting its scalar
+  subfields is sent anonymously — confirmed on non-empty record data
+  (`data.<field>`); sensitive record keys (email/full_name/...) are noted.
+  POST JSON first with a GET `?query=` fallback for GET-only endpoints.
+  Batching/alias-amplification/deep-nesting probes are deliberately excluded
+  (DoS-shaped, manual decision). Output:
+  `Loot/verification/graphapi/graphapi_verification.json/.txt` +
+  `all_findings.html` + per-finding `poc.html`; report + dashboard updated.
+  **Northstar results: 8 confirmed rows** — `/graphql` and `/graphiql` both
+  expose introspection (6 named types) and anonymous `users` (8 records incl.
+  email/full_name), `shipments` (7), `articles` (6) queries.
+- **All verify/ classes are now implemented** (xss, sqli, lfi, ssrf, ssti,
+  redirect, idor, rce, debug_logic, graphapi) — each with
+  `Loot/verification/<class>/<class>_verification.json/.txt` +
+  `all_findings.html` + per-finding `poc.html` folders, a matching block on
+  the report's Active Verification tab, and a dashboard panel. Per-engagement
+  headline results on the Northstar testbed: XSS 14 confirmed (10/11
+  seeded), SQLi 4/4 seeded, LFI 23 (3/3 endpoints), SSRF 19 (3/3), SSTI 4
+  (2/2), redirect 3 (3/3), IDOR 10 (6/10 seeded, others auth/other-class),
+  RCE 0 (correct negative — no real RCE), debug surfaces 18, GraphQL 8.
+  `verify/` remains separate from `run_pipeline()` — the default report
+  never auto-exploits.
+- Remaining known gaps: POST-finding browser confirmation (current
+  `browser_verify()` is GET-only — a POST PoC can't be replayed by a plain
+  page navigation) and no grading.py integration yet (the JSON output is
+  shaped for that, but a human still reviews `verify/`'s own output before
+  anything becomes a reported finding).
 
 ## dashboard.py — project-based engagement console (reworked for professional use 2026-12-30)
 
@@ -976,7 +1322,9 @@ tools. Organized the way a pentest company works, not as a dev harness:
 - **Projects, not folder lists.** A project = an engagement (client/program
   name, target, authorized scope boxes, notes, lifecycle status
   planning/active/reporting/closed). The CLI already names every run folder
-  `{client}_{YYYYMMDD}` and archives same-day re-runs into `previous/` —
+  `{client}_{YYYYMMDD}` (under the dedicated `engagements/` root — mirrored
+  locally in `dashboard.py::engagements_root()` so the console stays
+  standalone) and archives same-day re-runs into `previous/` —
   the console maps that existing structure onto projects: matching folders
   are the project's runs, `previous/` snapshots are archived runs (own
   findings count + report link). **The project's client name is the lineage

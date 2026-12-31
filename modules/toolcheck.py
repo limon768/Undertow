@@ -58,7 +58,8 @@ TOOLS = {
     },
     "gf-patterns": {"install": ("data", None), "note": "rerun --check-tools --install to fetch them (github.com/1ndianl33t/Gf-Patterns)"},
     "wpscan-db":   {"install": ("data", None), "note": "WPScan cannot scan without it — rerun --check-tools --install"},
-    "arjun":      {"install": ("pipx", "arjun"), "note": "Kali blocks system pip installs — pipx is the supported path"},
+    "x8":         {"install": ("cargo", "x8"), "note": "Stage 6b parameter discovery (preferred over arjun — robust on 4xx/redirect responses)"},
+    "arjun":      {"install": ("pipx", "arjun"), "note": "fallback for Stage 6b parameter discovery when x8 is absent"},
     "jsleak":     {"install": ("go", "github.com/channyein1337/jsleak@latest")},
     "trufflehog": {"install": ("apt", "trufflehog")},
     "nuclei":     {"install": ("go", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest")},
@@ -212,11 +213,18 @@ def _install_pipx(package: str) -> bool:
     return _quiet(["pipx", "install", package], 600)
 
 
+def _install_cargo(package: str) -> bool:
+    if not shutil.which("cargo"):
+        _failures[_current] = "cargo (Rust) is not installed"
+        return False
+    return _quiet(["cargo", "install", package], 900)
+
+
 def add_user_bin_dirs() -> None:
-    """go and pipx install into per-user folders that are often not on PATH,
-    which would make installed tools look missing."""
+    """go, pipx and cargo install into per-user folders that are often not on
+    PATH, which would make installed tools look missing."""
     paths = os.environ.get("PATH", "").split(os.pathsep)
-    extra = [str(Path.home() / d) for d in ("go/bin", ".local/bin")]
+    extra = [str(Path.home() / d) for d in ("go/bin", ".local/bin", ".cargo/bin")]
     os.environ["PATH"] = os.pathsep.join(paths + [d for d in extra if d not in paths])
 
 
@@ -335,7 +343,8 @@ def check_tools(names: list, auto_install: bool = False) -> dict:
 
         print(f"  ... installing {name}")
         method, target = tool["install"]
-        installers = {"apt": _install_apt, "go": _install_go, "pipx": _install_pipx}
+        installers = {"apt": _install_apt, "go": _install_go, "pipx": _install_pipx,
+                      "cargo": _install_cargo}
         installed = installers[method](target)
         if installed and _present(name):
             status[name] = "installed"

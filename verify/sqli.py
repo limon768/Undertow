@@ -27,7 +27,9 @@ no UNION SELECT data extraction and no stacked modification here.
      payload reflected back. A hit is CONFIRMED only when (a) the identical
      probe reproduces the signature on a second request -- a one-off app
      crash unrelated to SQL is exactly what this rules out -- and (b) a
-     non-quote control probe (base + "!") does NOT produce the same
+     benign control probe (base + " ", SQL-neutral in both quoted and
+     numeric context -- "!" is itself a SQL syntax error in a numeric value,
+     which false-blocked numeric-context params) does NOT produce the same
      signature, i.e. the error is quote-caused, not "this endpoint DB-errors
      on any odd input". The classic `''` double-single-quote "repair" is
      sent too, but recorded as supporting information only, never as a
@@ -79,13 +81,17 @@ There is no browser-confirmation equivalent for SQLi (no DOM to watch
 fire) -- the reproduce / three-way / repeat discipline above is what
 replaces it, which is why "confirmed" never rests on a single sample.
 
-Output: Loot/sqli_verification.txt (human-readable) and
-Loot/sqli_verification.json (structured, candidate list for a future
-grading.py integration) in the target engagement folder.
+Output: Loot/verification/sqli/sqli_verification.txt (human-readable),
+Loot/verification/sqli/sqli_verification.json (structured), and
+Loot/verification/sqli/all_findings.html (one self-contained overview of
+every confirmed finding with screenshot, parameter, one-click PoC URL and a
+link to its per-finding poc.html), plus one folder per confirmed finding
+under Loot/verification/sqli/ in the target engagement folder.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import difflib
 import html
 import json
@@ -253,7 +259,15 @@ def send_probe(session, cand: "common.Candidate", hosts: set[str], value: str,
 # --------------------------------------------------------------- tier 1: error-based
 
 BREAKOUT_PROBES = ["'", '"', "`", ")", "\\"]
-NONQUOTE_CONTROL = "!"
+# Control probe: a suffix that is SQL-neutral in BOTH numeric and string
+# context. The original "!" control false-blocked every numeric-context
+# param: `WHERE id = 1!` is itself an SQL syntax error, so the control
+# produced the same DB-error signature as the quote probe and the tier
+# refused to confirm (Northstar V-001/V-002/V-003 fell through to tier 2
+# unnecessarily). A trailing space is a valid SQL continuation in either
+# context (`1 ` / `'1 '`), so it stays clean for a genuinely quote-caused
+# error while still catching a page that DB-errors on any input at all.
+NONQUOTE_CONTROL = " "
 
 
 def run_error_tier(session, cand, hosts, base, baseline, timeout, delay) -> dict:
@@ -474,6 +488,98 @@ def _safe_text(s: str) -> str:
     return "".join(c if c in ("\n", "\t") or ord(c) >= 32 else f"\\x{ord(c):02x}" for c in s)
 
 
+ALL_FINDINGS_CSS = """
+:root{color-scheme:light;--bg:#f9f9f7;--surface:#fcfcfb;--text:#0b0b0b;
+  --muted:#898781;--border:rgba(11,11,11,.1);--accent:#2a78d6;
+  --crit:#d03b3b;--warn:#fab219;--good:#0ca30c}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0d0d0d;
+  --surface:#1a1a19;--text:#fff;--muted:#898781;--border:rgba(255,255,255,.1)}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);
+  font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:1.5}
+header{background:var(--surface);border-bottom:1px solid var(--border);
+  padding:18px 28px}h1{margin:0;font-size:18px;letter-spacing:.04em}
+header .sub{color:var(--muted);font-size:12px;margin-top:2px}
+main{max-width:1000px;margin:0 auto;padding:20px 24px 60px}
+.stats{color:var(--muted);font-size:12px;margin-bottom:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:8px;
+  padding:16px 18px;margin-bottom:14px}
+.head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.title{font-weight:650;font-size:14px;word-break:break-all;margin:4px 0 2px}
+.meta{color:var(--muted);font-size:12px;margin-bottom:6px}
+code{background:var(--bg);padding:1px 6px;border-radius:4px;font-size:12px}
+.badge{display:inline-flex;padding:2px 8px;border-radius:4px;font-size:10.5px;
+  font-weight:700;text-transform:uppercase;background:rgba(12,163,12,.14);color:var(--good)}
+.badge.ev{background:rgba(42,120,214,.14);color:var(--accent)}
+.payload{background:var(--bg);border:1px solid var(--border);border-radius:6px;
+  padding:8px 10px;font-size:12px;overflow-x:auto;white-space:pre-wrap;
+  word-break:break-all;margin:6px 0}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.btn{display:inline-block;padding:6px 12px;border-radius:6px;border:1px solid var(--border);
+  text-decoration:none;color:var(--text);font-size:12.5px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+img.shot{display:block;max-width:100%;border:1px solid var(--border);border-radius:6px;margin-top:8px}
+.empty{color:var(--muted);font-style:italic}
+"""
+
+
+def build_all_findings_html(root: Path, rows: list[dict]) -> str:
+    """One self-contained overview of every confirmed SQLi finding (screenshot
+    embedded as a data URI, parameter, one-click PoC URL where it is a GET,
+    and a link to its per-finding poc.html). Sits in the same directory as
+    the per-finding folders."""
+    confirmed = [r for r in rows if r.get("confirmed")]
+    cards: list[str] = []
+    for r in confirmed:
+        shot = ""
+        if r.get("screenshot"):
+            p = root / r["screenshot"]
+            try:
+                data = base64.b64encode(p.read_bytes()).decode("ascii")
+                shot = f'<img class="shot" src="data:image/png;base64,{data}" alt="screenshot">'
+            except OSError:
+                pass
+        actions = []
+        if r.get("poc_url"):
+            actions.append(
+                f'<a class="btn primary" href="{html.escape(r["poc_url"], quote=True)}" '
+                f'target="_blank" rel="noopener">Open PoC URL &rarr;</a>')
+        if r.get("poc_html"):
+            parts = str(r["poc_html"]).replace("\\", "/").split("/")
+            rel = "/".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+            actions.append(f'<a class="btn" href="{html.escape(rel, quote=True)}">PoC page</a>')
+        tech = html.escape(str(r.get("technique") or ""))
+        engine = (f' &middot; engine guess <code>{html.escape(r["db_engine_guess"])}</code>'
+                  if r.get("db_engine_guess") else "")
+        cards.append(f"""
+  <div class="card">
+    <div class="head">
+      <span class="badge">confirmed</span>
+      <span class="badge ev">{tech}</span>
+    </div>
+    <div class="title">{html.escape(r.get("method", ""))} {html.escape(r.get("url", ""))}</div>
+    <div class="meta">parameter <code>{html.escape(str(r.get("param", "")))}</code>
+      &middot; source {html.escape(str(r.get("source", "")))}{engine}</div>
+    <div class="payload"><code>{html.escape(str(r.get("evidence_payload") or ""))}</code></div>
+    <div class="payload"><code>{html.escape(str(r.get("poc_curl") or ""))}</code></div>
+    <div class="actions">{"".join(actions)}</div>
+    {shot}
+  </div>""")
+    body = "".join(cards) if cards else '<div class="empty">no confirmed SQLi findings</div>'
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UNDERTOW — confirmed SQLi findings</title>
+<style>{ALL_FINDINGS_CSS}</style></head>
+<body>
+<header><h1>UNDERTOW — confirmed SQLi findings</h1>
+<div class="sub">{html.escape(str(root))}</div></header>
+<main>
+<div class="stats">{len(confirmed)} confirmed finding(s) of {len(rows)} candidate(s) tested</div>
+{body}
+</main></body></html>
+"""
+
+
 def build_poc_html(cand: "common.Candidate", row: dict) -> str:
     """A standalone, professional PoC document for one confirmed SQLi
     finding -- unlike xss.py's, there is no live-executing exploit markup
@@ -590,7 +696,7 @@ def main() -> int:
     ap.add_argument("engagement_folder")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--delay", type=float, default=0.2)
-    ap.add_argument("--max-candidates", type=int, default=50)
+    ap.add_argument("--max-candidates", type=int, default=150)
     ap.add_argument("--no-time", action="store_true",
                     help="skip tier 3 (time-based blind) entirely -- slow and noisy")
     ap.add_argument("--time-delay", type=float, default=5.0,
@@ -724,9 +830,11 @@ def main() -> int:
             host = urlsplit(cand.url).hostname or cand.url
             finding_dir = common.finding_folder(root, "sqli", finding_index, host, cand.param)
 
+            if cand.method == "GET":
+                row["poc_url"] = common.set_param(cand.url, cand.param, row["evidence_payload"])
             if browser_ok and cand.method == "GET":
                 time.sleep(args.delay)
-                poc_url = common.set_param(cand.url, cand.param, row["evidence_payload"])
+                poc_url = row["poc_url"]
                 png_path = finding_dir / "screenshot.png"
                 sres = common.browser_screenshot(poc_url, png_path, args.timeout)
                 if sres.get("saved"):
@@ -748,9 +856,13 @@ def main() -> int:
 
         report_rows.append(row)
 
-    out_json = root / "Loot" / "sqli_verification.json"
-    out_txt = root / "Loot" / "sqli_verification.txt"
+    out_dir = root / "Loot" / "verification" / "sqli"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_json = out_dir / "sqli_verification.json"
+    out_txt = out_dir / "sqli_verification.txt"
+    all_html = out_dir / "all_findings.html"
     out_json.write_text(json.dumps(report_rows, indent=2), encoding="utf-8")
+    all_html.write_text(build_all_findings_html(root, report_rows), encoding="utf-8")
 
     lines = [
         "UNDERTOW verify/sqli.py -- active SQL-injection verification",
@@ -838,6 +950,7 @@ def main() -> int:
     out_txt.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nwrote {out_txt}")
     print(f"wrote {out_json}")
+    print(f"wrote {all_html}")
     return 0
 
 

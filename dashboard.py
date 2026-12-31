@@ -10,7 +10,8 @@ Organized the way a pentest engagement actually works:
   Projects   an engagement = a project (client/program name, target,
              authorized scope, notes, lifecycle status). The CLI already
              creates one engagement folder per run day named
-             `{client}_{YYYYMMDD}` and archives same-day re-runs into
+             `{client}_{YYYYMMDD}` under the dedicated engagements root
+             (default engagements/) and archives same-day re-runs into
              `previous/` -- the dashboard maps that existing structure
              onto the project: every matching folder is a run, every
              previous/ snapshot is an archived run. Folders matching no
@@ -54,10 +55,12 @@ SETTINGS_FILE = DASH_DIR / "settings.json"
 PROJECTS_FILE = DASH_DIR / "projects.json"
 CONFIG_FILE = REPO_ROOT / ".undertow.config"
 
-# The pipeline creates engagement folders in its working directory; the
-# dashboard always runs it with cwd=REPO_ROOT, so that is the engagements
-# root. Mirrors modules/config.py's KNOWN_KEYS (kept local so the dashboard
-# stays standalone like verify/).
+# The pipeline creates every engagement folder under a dedicated engagements
+# root (default: engagements/ next to this file), NOT the repo root — folders
+# created before that root existed live directly in the repo root and are
+# still discovered/served (legacy). engagements_root() mirrors
+# modules/config.py's engagements_dir() and KNOWN_KEYS mirrors its token
+# keys (both kept local so the dashboard stays standalone like verify/).
 KNOWN_KEYS = {
     "GITHUB_TOKEN": "Stage 1 github-subdomains passive source",
     "WPSCAN_API_TOKEN": "Stage 9 wpscan vulnerability-DB lookups (avoids rate-limiting)",
@@ -65,7 +68,7 @@ KNOWN_KEYS = {
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,40}$")
 ENGAGEMENT_DIR_RE = re.compile(r"([A-Za-z0-9._ -]+_\d{8})[/\\]")
 PROJECT_STATUSES = ("planning", "active", "reporting", "closed")
-DASHBOARD_VERSION = "1.1"
+DASHBOARD_VERSION = "1.6"
 
 
 # --------------------------------------------------------------- run state
@@ -124,15 +127,16 @@ def _reader(proc: subprocess.Popen, log_file) -> None:
                 pass
         if STATE.engagement is None:
             m = ENGAGEMENT_DIR_RE.search(line)
-            if m and (REPO_ROOT / m.group(1)).is_dir():
+            if m and resolve_engagement(m.group(1)):
                 STATE.engagement = m.group(1)
     proc.stdout.close()
     STATE.exit_code = proc.wait()
     STATE.append(f"[dashboard] process exited with code {STATE.exit_code}")
     if STATE.notes_pending and STATE.engagement:
-        note_file = REPO_ROOT / STATE.engagement / "Note.txt"
+        engagement_root = resolve_engagement(STATE.engagement)
+        note_file = engagement_root / "Note.txt" if engagement_root else None
         try:
-            if note_file.exists():
+            if note_file and note_file.exists():
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
                 with note_file.open("a", encoding="utf-8") as fh:
                     fh.write(f"\n[dashboard {stamp}]\n{STATE.notes_pending.strip()}\n")
@@ -227,6 +231,48 @@ def _is_engagement_dir(p: Path) -> bool:
         or (p / "attack_vectors.json").exists())
 
 
+def engagements_root() -> Path:
+    """Dedicated root the pipeline creates engagement folders under: env
+    var wins, then ENGAGEMENTS_DIR in .undertow.config, then engagements/
+    next to this file (mirrors modules/config.py — kept local so the
+    dashboard stays standalone like verify/)."""
+    env = os.environ.get("UNDERTOW_ENGAGEMENTS_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    cfg = read_config().get("ENGAGEMENTS_DIR")
+    if cfg:
+        return Path(cfg).expanduser().resolve()
+    return REPO_ROOT / "engagements"
+
+
+def resolve_engagement(name: str) -> Path | None:
+    """An engagement folder by bare name: the engagements root first, then
+    the repo root (folders created before the dedicated root existed).
+    Only real engagement folders (_is_engagement_dir) resolve — never an
+    arbitrary repo directory (serving and Note.txt appends are gated on
+    this)."""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    for base in (engagements_root(), REPO_ROOT):
+        cand = base / name
+        if _is_engagement_dir(cand):
+            return cand
+    return None
+
+
+def iter_engagement_dirs() -> list[Path]:
+    """Every engagement folder across both locations, newest first. A name
+    present in both counts once (the engagements root wins)."""
+    seen: dict[str, Path] = {}
+    for base in (engagements_root(), REPO_ROOT):
+        if not base.is_dir():
+            continue
+        for p in base.iterdir():
+            if _is_engagement_dir(p):
+                seen.setdefault(p.name, p)
+    return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
 def _run_info(folder: Path, sub: str = "") -> dict:
     """Summary of one run: the live folder or a previous/<ts> snapshot."""
     root = folder / "previous" / sub if sub else folder
@@ -253,8 +299,7 @@ def project_runs(client: str) -> list[dict]:
     """Every run for a project: all {client}_{date} folders (newest first),
     plus each folder's previous/ snapshots as archived runs."""
     rx = re.compile(re.escape(client) + r"_\d{8}")
-    folders = sorted((p for p in REPO_ROOT.iterdir() if _is_engagement_dir(p) and rx.fullmatch(p.name)),
-                     key=lambda p: p.stat().st_mtime, reverse=True)
+    folders = [p for p in iter_engagement_dirs() if rx.fullmatch(p.name)]
     runs: list[dict] = []
     for f in folders:
         runs.append(_run_info(f))
@@ -274,9 +319,9 @@ def projects_overview() -> dict:
     for slug, meta in projects.items():
         client = meta.get("client", "")
         rx = re.compile(re.escape(client) + r"_\d{8}")
-        folders = [p.name for p in REPO_ROOT.iterdir() if _is_engagement_dir(p) and rx.fullmatch(p.name)]
-        claimed.update(folders)
-        latest = REPO_ROOT / folders[0] if folders else None
+        folders = [p for p in iter_engagement_dirs() if rx.fullmatch(p.name)]
+        claimed.update(p.name for p in folders)
+        latest = folders[0] if folders else None  # newest first
         av = _json_file(latest / "attack_vectors.json") if latest else None
         xv = _verification_counts(latest) if latest else {}
         entries.append({
@@ -291,17 +336,28 @@ def projects_overview() -> dict:
     standalone = [{
         "name": p.name, "mtime": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
         "findings": len(_json_file(p / "attack_vectors.json") or []),
-    } for p in sorted(REPO_ROOT.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
-        if _is_engagement_dir(p) and p.name not in claimed]
+    } for p in iter_engagement_dirs() if p.name not in claimed]
     return {"projects": entries, "standalone": standalone[:30]}
+
+
+def _verification_json(root: Path, vclass: str):
+    """verify/ output rows: Loot/verification/<class>/<class>_verification.json
+    (current layout), falling back to the legacy Loot/ root location."""
+    for path in (root / "Loot" / "verification" / vclass / f"{vclass}_verification.json",
+                 root / "Loot" / f"{vclass}_verification.json"):
+        rows = _json_file(path)
+        if isinstance(rows, list):
+            return rows
+    return None
 
 
 def _verification_counts(root: Path | None) -> dict:
     if not root:
         return {}
     out = {}
-    for vclass in ("xss", "sqli"):
-        rows = _json_file(root / "Loot" / f"{vclass}_verification.json")
+    for vclass in ("xss", "sqli", "lfi", "ssrf", "ssti", "redirect", "idor", "rce",
+                   "debug_logic", "graphapi"):
+        rows = _verification_json(root, vclass)
         if isinstance(rows, list):
             out[vclass] = sum(1 for r in rows if r.get("confirmed"))
     return out
@@ -328,8 +384,8 @@ def _json_file(path: Path):
 
 
 def engagement_summary(folder: str) -> dict | None:
-    root = REPO_ROOT / folder
-    if not root.is_dir():
+    root = resolve_engagement(folder)
+    if root is None:
         return None
     findings = _json_file(root / "attack_vectors.json") or []
     sev: dict[str, int] = {}
@@ -362,8 +418,8 @@ def engagement_summary(folder: str) -> dict | None:
              if (root / sub).is_dir()
              for p in sorted((root / sub).glob("*.png"))[:20]]
 
-    def verify_rows(fname: str) -> dict | None:
-        rows = _json_file(root / "Loot" / fname)
+    def verify_rows(vclass: str) -> dict | None:
+        rows = _verification_json(root, vclass)
         if not isinstance(rows, list):
             return None
         confirmed = [r for r in rows if r.get("confirmed")]
@@ -402,8 +458,16 @@ def engagement_summary(folder: str) -> dict | None:
         } for e in endpoints[:150]],
         "api_auth_counts": auth_counts,
         "screenshots": shots,
-        "xss_verification": verify_rows("xss_verification.json"),
-        "sqli_verification": verify_rows("sqli_verification.json"),
+        "xss_verification": verify_rows("xss"),
+        "sqli_verification": verify_rows("sqli"),
+        "lfi_verification": verify_rows("lfi"),
+        "ssrf_verification": verify_rows("ssrf"),
+        "ssti_verification": verify_rows("ssti"),
+        "redirect_verification": verify_rows("redirect"),
+        "idor_verification": verify_rows("idor"),
+        "rce_verification": verify_rows("rce"),
+        "debug_logic_verification": verify_rows("debug_logic"),
+        "graphapi_verification": verify_rows("graphapi"),
         "note": "\n".join(_read_lines(root / "Note.txt", 60)),
     }
 
@@ -603,11 +667,12 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p and p not in (".", "..")][1:]
         if not parts:
             return self._json({"error": "bad path"}, 400)
-        root = (REPO_ROOT / parts[0]).resolve()
-        if not str(root).startswith(str(REPO_ROOT.resolve())) or not root.is_dir():
+        root = resolve_engagement(parts[0])
+        if root is None:
             return self._json({"error": "no such engagement"}, 404)
+        root = root.resolve()
         target = (root / "/".join(parts[1:])).resolve() if len(parts) > 1 else root
-        if not str(target).startswith(str(root)):
+        if not target.is_relative_to(root):
             return self._json({"error": "bad path"}, 400)
         if not target.is_file():
             return self._json({"error": "no such file"}, 404)
@@ -690,10 +755,10 @@ class Handler(BaseHTTPRequestHandler):
             if vclass not in ("xss", "sqli"):
                 return self._json({"ok": False, "error": "vclass must be xss or sqli"}, 400)
             runs = project_runs(projects[slug].get("client", ""))
-            folder = runs[0]["folder"] if runs else None
+            folder = resolve_engagement(runs[0]["folder"]) if runs else None
             if not folder:
                 return self._json({"ok": False, "error": "project has no completed run to verify against"}, 400)
-            ok, msg = start_process([sys.executable, f"verify/{vclass}.py", folder], vclass, slug)
+            ok, msg = start_process([sys.executable, f"verify/{vclass}.py", str(folder)], vclass, slug)
             return self._json({"ok": ok, "error": None if ok else msg})
 
         if path.startswith("/api/projects/"):
@@ -1240,6 +1305,30 @@ async function loadProject(slug) {
     if (s.sqli_verification)
       det.appendChild(detailsPanel("SQLi verification — " + s.sqli_verification.confirmed_count + " confirmed of " + s.sqli_verification.tested,
         buildVerifyTable(s.sqli_verification.confirmed, false)));
+    if (s.lfi_verification)
+      det.appendChild(detailsPanel("LFI verification — " + s.lfi_verification.confirmed_count + " confirmed of " + s.lfi_verification.tested,
+        buildVerifyTable(s.lfi_verification.confirmed, false)));
+    if (s.ssrf_verification)
+      det.appendChild(detailsPanel("SSRF verification — " + s.ssrf_verification.confirmed_count + " confirmed of " + s.ssrf_verification.tested,
+        buildVerifyTable(s.ssrf_verification.confirmed, false)));
+    if (s.ssti_verification)
+      det.appendChild(detailsPanel("SSTI verification — " + s.ssti_verification.confirmed_count + " confirmed of " + s.ssti_verification.tested,
+        buildVerifyTable(s.ssti_verification.confirmed, false)));
+    if (s.redirect_verification)
+      det.appendChild(detailsPanel("Open redirect verification — " + s.redirect_verification.confirmed_count + " confirmed of " + s.redirect_verification.tested,
+        buildVerifyTable(s.redirect_verification.confirmed, false)));
+    if (s.idor_verification)
+      det.appendChild(detailsPanel("IDOR / access control — " + s.idor_verification.confirmed_count + " confirmed of " + s.idor_verification.tested,
+        buildVerifyTable(s.idor_verification.confirmed, false)));
+    if (s.rce_verification)
+      det.appendChild(detailsPanel("RCE verification — " + s.rce_verification.confirmed_count + " confirmed of " + s.rce_verification.tested,
+        buildVerifyTable(s.rce_verification.confirmed, false)));
+    if (s.debug_logic_verification)
+      det.appendChild(detailsPanel("Debug surfaces — " + s.debug_logic_verification.confirmed_count + " confirmed of " + s.debug_logic_verification.tested,
+        buildVerifyTable(s.debug_logic_verification.confirmed, false)));
+    if (s.graphapi_verification)
+      det.appendChild(detailsPanel("GraphQL API — " + s.graphapi_verification.confirmed_count + " confirmed of " + s.graphapi_verification.tested,
+        buildVerifyTable(s.graphapi_verification.confirmed, false)));
     det.appendChild(detailsPanel("Recon artifacts", buildArtifacts(s)));
     if (s.screenshots.length) det.appendChild(detailsPanel("Screenshots (" + s.screenshots.length + ")", buildShots(s)));
     if (s.run_notes.length) det.appendChild(detailsPanel("Skipped / partial / failed tools (" + s.run_notes.length + ")", buildRunNotes(s)));

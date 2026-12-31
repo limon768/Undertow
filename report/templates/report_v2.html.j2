@@ -479,6 +479,397 @@
       </details>
       {% endif %}
       {% endif %}
+
+      {% if lfi_verification.status == 'not_run' %}
+      <div class="empty">verify/lfi.py was not run against this engagement.</div>
+      {% else %}
+      <h3>LFI / path traversal — {{ lfi_verification.confirmed|length }} confirmed of {{ lfi_verification.tested }} candidate(s) tested</h3>
+
+      {% if lfi_verification.confirmed %}
+        {% for f in lfi_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>File disclosed</th><td><code>{{ f.file_kind }}</code></td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+              <tr><th>Signature</th><td><code>{{ f.evidence_signature }}</code></td></tr>
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <h4>Payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+
+            <div class="scope-note">A known-file signature appeared in the response (absent from the benign control response) and reproduced on an identical second request — never confirmed on a bare 200 or a generic error page.</div>
+
+            {% if f.screenshot_data_uri %}
+            <h4>Screenshot</h4>
+            <img class="verify-shot" src="{{ f.screenshot_data_uri }}" alt="LFI PoC screenshot for {{ f.url }}">
+            {% elif f.method == 'POST' %}
+            <div class="scope-note">POST-delivered finding — no screenshot in this version beyond the curl PoC above.</div>
+            {% endif %}
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/lfi.py ran — {{ lfi_verification.tested }} candidate(s) tested, no confirmed LFI this engagement.</div>
+      {% endif %}
+
+      {% if lfi_verification.review %}
+      <details class="panel">
+        <summary><h2>LFI — needs manual review ({{ lfi_verification.review|length }})</h2><span class="chevron">▶</span></summary>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>URL</th><th>Param</th><th>Verdict</th><th>Reason</th></tr></thead>
+            <tbody>
+            {% for r in lfi_verification.review %}
+            <tr><td><code>{{ r.url }}</code></td><td>{{ r.param }}</td><td>{{ r.verdict }}</td><td class="rationale">{{ r.review_reason }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <div class="scope-note">Signals that did not meet the confirmation discipline — worth a manual look, not confirmed either way.</div>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+
+      {% if ssrf_verification.status == 'not_run' %}
+      <div class="empty">verify/ssrf.py was not run against this engagement.</div>
+      {% else %}
+      <h3>SSRF — {{ ssrf_verification.confirmed|length }} confirmed of {{ ssrf_verification.tested }} candidate(s) tested</h3>
+
+      {% if ssrf_verification.confirmed %}
+        {% for f in ssrf_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Signature</th><td><code>{{ f.signature_kind }}</code></td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <h4>Fetch payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+
+            <div class="scope-note">Cloud-metadata content signature appeared in the response (absent from the benign control response) — the server fetched the supplied URL on its own behalf. Payloads only target loopback / link-local metadata addresses.</div>
+
+            {% if f.screenshot_data_uri %}
+            <h4>Screenshot</h4>
+            <img class="verify-shot" src="{{ f.screenshot_data_uri }}" alt="SSRF PoC screenshot for {{ f.url }}">
+            {% elif f.method == 'POST' %}
+            <div class="scope-note">POST-delivered finding — no screenshot in this version beyond the curl PoC above.</div>
+            {% endif %}
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/ssrf.py ran — {{ ssrf_verification.tested }} candidate(s) tested, no confirmed SSRF this engagement.</div>
+      {% endif %}
+
+      {% if ssrf_verification.review %}
+      <details class="panel">
+        <summary><h2>SSRF — needs manual review ({{ ssrf_verification.review|length }})</h2><span class="chevron">▶</span></summary>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>URL</th><th>Param</th><th>Verdict</th><th>Reason</th></tr></thead>
+            <tbody>
+            {% for r in ssrf_verification.review %}
+            <tr><td><code>{{ r.url }}</code></td><td>{{ r.param }}</td><td>{{ r.verdict }}</td><td class="rationale">{{ r.review_reason }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <div class="scope-note">Loopback fetches that returned content differing from the control response — worth a manual look, not confirmed either way.</div>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+
+      {% if ssti_verification.status == 'not_run' %}
+      <div class="empty">verify/ssti.py was not run against this engagement.</div>
+      {% else %}
+      <h3>SSTI — {{ ssti_verification.confirmed|length }} confirmed of {{ ssti_verification.tested }} candidate(s) tested</h3>
+
+      {% if ssti_verification.confirmed %}
+        {% for f in ssti_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Engine hint</th><td>{{ f.engine }}</td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+              <tr><th>Evaluated result</th><td><code>{{ f.evidence_payload }}</code> &rarr; <code>{{ f.expected_result }}</code></td></tr>
+              <tr><th>Second expression</th><td><code>{{ f.second_payload }}</code> &rarr; <code>{{ f.second_expected }}</code></td></tr>
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <div class="scope-note">Two independent random arithmetic expressions in the same engine syntax both evaluated to their expected results (absent from the benign control response) — never confirmed on reflection or error text alone.</div>
+
+            {% if f.screenshot_data_uri %}
+            <h4>Screenshot</h4>
+            <img class="verify-shot" src="{{ f.screenshot_data_uri }}" alt="SSTI PoC screenshot for {{ f.url }}">
+            {% endif %}
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/ssti.py ran — {{ ssti_verification.tested }} candidate(s) tested, no confirmed SSTI this engagement.</div>
+      {% endif %}
+
+      {% if ssti_verification.review %}
+      <details class="panel">
+        <summary><h2>SSTI — needs manual review ({{ ssti_verification.review|length }})</h2><span class="chevron">▶</span></summary>
+        <div class="panel-body">
+          <table>
+            <thead><tr><th>URL</th><th>Param</th><th>Verdict</th><th>Reason</th></tr></thead>
+            <tbody>
+            {% for r in ssti_verification.review %}
+            <tr><td><code>{{ r.url }}</code></td><td>{{ r.param }}</td><td>{{ r.verdict }}</td><td class="rationale">{{ r.review_reason }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <div class="scope-note">Signals that did not meet the confirmation discipline — worth a manual look, not confirmed either way.</div>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+
+      {% if redirect_verification.status == 'not_run' %}
+      <div class="empty">verify/redirect.py was not run against this engagement.</div>
+      {% else %}
+      <h3>Open redirect — {{ redirect_verification.confirmed|length }} confirmed of {{ redirect_verification.tested }} candidate(s) tested</h3>
+
+      {% if redirect_verification.confirmed %}
+        {% for f in redirect_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique }}</td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+              <tr><th>Target / Location</th><td><code>{{ f.location }}</code></td></tr>
+              {% if f.oauth_code %}<tr><th>OAuth code leaked</th><td><code>{{ f.oauth_code }}</code></td></tr>{% endif %}
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <h4>Payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+
+            <div class="scope-note">Confirmed by a parsed Location header pointing at the random marker host (or, for DOM findings, a headless-browser navigation to an in-scope marker path) — never a bare "the body contains the value".</div>
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/redirect.py ran — {{ redirect_verification.tested }} candidate(s) tested, no confirmed open redirect this engagement.</div>
+      {% endif %}
+      {% endif %}
+
+      {% if idor_verification.status == 'not_run' %}
+      <div class="empty">verify/idor.py was not run against this engagement.</div>
+      {% else %}
+      <h3>IDOR / broken access control — {{ idor_verification.confirmed|length }} confirmed of {{ idor_verification.tested }} row(s) tested</h3>
+
+      {% if idor_verification.confirmed %}
+        {% for f in idor_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique }}</td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+              <tr><th>Probe</th><td><code>{{ f.evidence_payload }}</code></td></tr>
+            </table>
+
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+
+            <div class="scope-note">{{ f.evidence_signature }}</div>
+
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/idor.py ran — {{ idor_verification.tested }} row(s) tested, no confirmed IDOR/access-control finding this engagement.</div>
+      {% endif %}
+      {% endif %}
+
+      {% if rce_verification.status == 'not_run' %}
+      <div class="empty">verify/rce.py was not run against this engagement.</div>
+      {% else %}
+      <h3>Command injection / RCE — {{ rce_verification.confirmed|length }} confirmed of {{ rce_verification.tested }} candidate(s) tested</h3>
+
+      {% if rce_verification.confirmed %}
+        {% for f in rce_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge critical">Confirmed</span>
+              {{ f.url }} — param <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique }}</td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+            </table>
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+            <h4>Payload</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+            <div class="scope-note">{{ f.evidence_signature }}</div>
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/rce.py ran — {{ rce_verification.tested }} candidate(s) tested, no confirmed command injection this engagement (payloads are non-destructive echo/sleep canaries).</div>
+      {% endif %}
+      {% endif %}
+
+      {% if debug_logic_verification.status == 'not_run' %}
+      <div class="empty">verify/debug_logic.py was not run against this engagement.</div>
+      {% else %}
+      <h3>Debug surfaces / information disclosure — {{ debug_logic_verification.confirmed|length }} confirmed of {{ debug_logic_verification.tested }} row(s) tested</h3>
+
+      {% if debug_logic_verification.confirmed %}
+        {% for f in debug_logic_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge medium">Exposed</span>
+              {{ f.url }} — <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Candidate source</th><td>{{ f.source }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique }}</td></tr>
+              <tr><th>Internal data</th><td>{{ f.evidence_name }}</td></tr>
+            </table>
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+            <div class="scope-note">{{ f.evidence_signature }}</div>
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/debug_logic.py ran — {{ debug_logic_verification.tested }} row(s) tested, no confirmed debug-surface exposure this engagement.</div>
+      {% endif %}
+      {% endif %}
+
+      {% if graphapi_verification.status == 'not_run' %}
+      <div class="empty">verify/graphapi.py was not run against this engagement.</div>
+      {% else %}
+      <h3>GraphQL API — {{ graphapi_verification.confirmed|length }} confirmed of {{ graphapi_verification.tested }} row(s) tested</h3>
+
+      {% if graphapi_verification.confirmed %}
+        {% for f in graphapi_verification.confirmed %}
+        <details class="panel" {% if loop.first %}open{% endif %}>
+          <summary>
+            <h2>
+              <span class="status-badge high">Confirmed</span>
+              {{ f.url }} — <code>{{ f.param }}</code>
+            </h2>
+            <span class="chevron">▶</span>
+          </summary>
+          <div class="panel-body">
+            <table>
+              <tr><th>Method</th><td>{{ f.method }}</td></tr>
+              <tr><th>Technique</th><td>{{ f.technique }}</td></tr>
+              <tr><th>Evidence</th><td>{{ f.evidence_name }}</td></tr>
+            </table>
+            <h4>PoC — one-liner</h4>
+            <div class="poc-block"><code>{{ f.poc_curl }}</code></div>
+            <h4>Query</h4>
+            <div class="poc-block"><code>{{ f.evidence_payload }}</code></div>
+            <div class="scope-note">{{ f.evidence_signature }}</div>
+            {% if f.poc_html %}
+            <div class="scope-note">Standalone PoC page (for client delivery): <code>{{ f.poc_html }}</code></div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      {% else %}
+      <div class="empty">verify/graphapi.py ran — {{ graphapi_verification.tested }} row(s) tested, no confirmed GraphQL abuse this engagement.</div>
+      {% endif %}
+      {% endif %}
     </div>
   </section>
 
@@ -539,7 +930,7 @@
       <div class="scope-note">{{ attack_surface.endpoints_no_auth }} endpoint(s) returned data with no auth signal at all — sensitive-looking paths among these are also escalated to the Attack Vectors tab (access control category).</div>
       {% endif %}
       {% else %}
-      <div class="empty">Stage 6c ran — no endpoints found in Loot/arjun.txt or Loot/params.txt.</div>
+      <div class="empty">Stage 6c ran — no endpoints found in Loot/x8.txt (or arjun.txt) or Loot/params.txt.</div>
       {% endif %}
 
       <h2 style="margin-top: 2rem;">Client-Side</h2>

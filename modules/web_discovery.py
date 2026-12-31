@@ -30,7 +30,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -315,6 +315,42 @@ def _ffuf_live_urls(dirbrute_dir: Path, base_urls: dict[str, str]) -> list[str]:
     return out
 
 
+def _filter_live_pool(urls: list[str], base_urls: dict[str, str], hosts: list[str]) -> list[str]:
+    """Keep only in-scope http(s) URLs whose (host, port) we actually found
+    reachable in this stage. `gau`/passive archives return years of URLs for
+    a hostname across ports/endpoints never confirmed alive — and for a
+    bare-IP target like a local test app, 100k+ lines of public-archive
+    noise that merely mention the IP. All of it used to land raw in urls.txt
+    (merge_dedupe applies no filter at all) and swamp Stage 6b's parameter
+    collection and the verify/ candidate pools; the scope check alone never
+    caught it because it is host-based, not port-based.
+
+    Port rule matches how resolve_base_url() searched: a host that answered
+    on a standard port keeps both standard ports (one may redirect to the
+    other); a host that only answered on a non-standard `--extra-ports` port
+    had 80/443 already tried and fail, so it keeps only that confirmed port.
+    A host with no resolved base falls back to standard ports only (that is
+    all the bare-host tool targets use)."""
+    allowed: dict[str, set[int]] = {}
+    for host, base in base_urls.items():
+        parts = urlsplit(base)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        allowed[host.lower().rstrip(".")] = {80, 443} if port in (80, 443) else {port}
+    for host in hosts:
+        allowed.setdefault(host.lower().rstrip("."), {80, 443})
+    kept = []
+    for url in filter_inscope_urls(urls, hosts):
+        try:
+            parts = urlsplit(url)
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            continue
+        host = (parts.hostname or "").lower().rstrip(".")
+        if port in allowed.get(host, {80, 443}):
+            kept.append(url)
+    return kept
+
+
 # --------------------------------------------------------------- orchestrate
 
 def run_stage5(
@@ -369,6 +405,12 @@ def run_stage5(
     url_sources = [r.outfile for r in (katana_r, gau_r, cariddi_r, robots_r) if r.outfile]
     ffuf_extra = _ffuf_live_urls(dirbrute_dir, base_urls)
     urls_file = runner.merge_dedupe(url_sources, loot_dir / "urls.txt", extra_lines=ffuf_extra)
+    # The merge is raw tool union (Rule-1 raw per-tool files stay untouched
+    # above) -- the pool it produces must still be URL-valid, in scope, and
+    # on a (host, port) actually confirmed reachable, or archive noise floods
+    # every downstream consumer (Stage 6b params, gf triage, verify/).
+    live_urls = _filter_live_pool(runner.read_lines(urls_file), base_urls, hosts)
+    runner.write_lines(urls_file, live_urls)
     stage.outputs["urls"] = urls_file
 
     for r in _run_waf_403_split(targets, subdomain_dir, timeout, engagement_root):

@@ -123,6 +123,23 @@ python3 undertow.py example.com \
 For a one-time pre-flight verification that every external tool is installed:
 `python3 undertow.py --check-tools --install` (checks + installs, then exits).
 
+### Full chain — recon + active verification in one run
+
+`--verify` is the opt-in switch that runs every `verify/` class right after the
+pipeline and refreshes the report's Active Verification tab (the default run
+never fires exploit payloads — rule 5):
+
+```bash
+python3 undertow.py example.com -MD example.com -C "Acme Corp" \
+  --verify --verify-cookie "session=..."
+```
+
+- `--verify-cookie` / `--verify-header 'Name: Value'` supply an authenticated
+  session to the verifiers that accept auth (stored-XSS pass, authenticated
+  IDOR swap, debug surfaces, GraphQL).
+- `--verify-slow` additionally runs the time-based sleep tiers (sqli/rce);
+  skipped by default.
+
 ## Scope model — the one hard rule
 
 A host is in-scope **only if** it matches `scope.txt` (IP/CIDR) or `web_scope.txt`
@@ -152,8 +169,15 @@ the same run (no separate scaffold step). Pass `-C "Client Name"` to name it
 `{Client_Name}_{YYYYMMDD}`; without it, the folder is just named after the target
 domain.
 
+Every engagement folder is created under a dedicated root — `engagements/` next to
+`undertow.py` — never the repo root, so the tool's directory stays the tool and not
+a pile of engagement data. Override with `ENGAGEMENTS_DIR` in `.undertow.config`
+or the `UNDERTOW_ENGAGEMENTS_DIR` env var (e.g. to keep engagement data on a
+separate drive). `--scan` and the dashboard still find folders created before the
+dedicated root existed (they live directly in the repo root, legacy).
+
 ```
-Acme_Corp_20261001/
+engagements/Acme_Corp_20261001/
 ├── scope.txt, web_scope.txt, out-of-scope.txt, Note.txt   (your scope inputs)
 ├── subdomain/      INSCOPE_domain.txt, INSCOPE_subdomain_ip.txt,
 │                   OUT_OF_SCOPE_domain.txt, alive_domain.txt,

@@ -77,6 +77,7 @@ def have(tool: str) -> bool:
 # Rather than raising the global default for every tool, each of these gets a
 # floor it's never run under even if --timeout is set lower.
 SLOW_TOOL_MIN_TIMEOUT = {
+    "x8": 400,
     "arjun": 400,
     "testssl.sh": 600,
     "nuclei": 900,

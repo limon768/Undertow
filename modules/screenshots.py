@@ -35,6 +35,10 @@ def _run_eyewitness(argv_input: list[str], outdir: Path, timeout: int, label: st
             capture_output=True,
             text=True,
             timeout=timeout,
+            # EyeWitness writes parsed_xml*.txt into its working directory --
+            # keep those inside the engagement's eyewitness output dir instead
+            # of polluting whatever directory undertow.py was launched from.
+            cwd=str(outdir),
         )
     except subprocess.TimeoutExpired as exc:
         runner.save_raw(engagement_root, f"eyewitness_{label}.txt", exc.stdout or "", exc.stderr or "")
@@ -71,12 +75,12 @@ def run_stage7(
         return stage
 
     sub_outdir = engagement_root / "subdomain" / "eyewitness"
-    stage.add(_run_eyewitness(["-f", str(inscope_domain_file)], sub_outdir, timeout, label="subdomain", engagement_root=engagement_root))
+    stage.add(_run_eyewitness(["-f", str(inscope_domain_file.resolve())], sub_outdir, timeout, label="subdomain", engagement_root=engagement_root))
 
     nmap_xml = engagement_root / "nmap" / ".nmap_raw.xml"
     nmap_outdir = engagement_root / "nmap" / "eyewitness"
     if nmap_xml.exists():
-        stage.add(_run_eyewitness(["-x", str(nmap_xml)], nmap_outdir, timeout, label="nmap", engagement_root=engagement_root))
+        stage.add(_run_eyewitness(["-x", str(nmap_xml.resolve())], nmap_outdir, timeout, label="nmap", engagement_root=engagement_root))
     else:
         stage.add(ToolResult(tool="eyewitness-nmap", ran=False, error="no Stage 4 nmap results to screenshot (run Stage 4 first)"))
 

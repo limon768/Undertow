@@ -19,7 +19,7 @@ from report.generator_v2 import render_report_v2
 from modules.runner import StageResult, ToolResult, read_lines, write_lines
 from modules.progress import PipelineProgress
 
-VERSION = "0.1.0"
+VERSION = "1.6"
 
 BANNER = r"""
    __  ___   ______  __________  __________ _       __
@@ -50,6 +50,11 @@ examples:
   # Recon only (Stages 1-8), service checks later with --scan
   undertow example.com -MD example.com --recon-only
 
+  # Full chain with active verification (opt-in: sends exploit payloads;
+  # --verify-cookie supplies an authenticated session for the authed tiers)
+  undertow example.com -MD example.com -C "Acme Corp" --verify \\
+      --verify-cookie "session=..."
+
   # Rerun only the service checks + report on an earlier run
   undertow example.com --scan
 
@@ -62,9 +67,11 @@ notes:
   - At least one of -S / -WS / -MD is required — there is no scope to gate on otherwise.
   - Everything from Stage 4 onward reads only INSCOPE_domain.txt / INSCOPE_subdomain_ip.txt;
     OUT_OF_SCOPE_domain.txt is an audit record, never read again downstream.
-  - --vuln-scan and --js-semgrep are intrusive/active — opt-in, never default.
+  - --vuln-scan, --js-semgrep and --verify are intrusive/active — opt-in, never default.
+    --verify runs every verify/ class after the pipeline and refreshes report.html.
   - The engagement folder is named "{client_name}_{YYYYMMDD}" when -C is given, otherwise
-    just the target domain.
+    just the target domain, and is created under engagements/ (see --help / CLAUDE.md;
+    override with ENGAGEMENTS_DIR in .undertow.config or UNDERTOW_ENGAGEMENTS_DIR).
 
   Full pipeline spec: docs/workflow_v2.html  ·  design notes: CLAUDE.md
 """
@@ -72,7 +79,7 @@ notes:
 CHECKED_TOOLS = [
     "subfinder", "httpx", "whatweb", "dnsx", "grepcidr", "cariddi", "subscraper",
     "naabu", "nmap", "smap", "shodan",
-    "katana", "gau", "gf", "gf-patterns", "arjun", "ffuf", "github-subdomains",
+    "katana", "gau", "gf", "gf-patterns", "x8", "ffuf", "github-subdomains",
     "jsleak", "trufflehog", "nuclei", "semgrep", "js-beautify",
     "eyewitness", "cloud_enum",
     "wpscan", "wpscan-db", "sslscan", "testssl.sh", "ssh-audit", "ike-scan", "subzy", "socialhunter", "nikto",
@@ -290,7 +297,29 @@ def _grade_and_report(target: str, root: Path, args, progress) -> None:
         report_path = render_report_v2(root, target, root / "report.html", vuln_scan=args.vuln_scan)
 
     print(f"\n[+] Stage 11 — Report written to {report_path}")
+    if getattr(args, "verify", False):
+        _run_verify_suite(target, root, args)
     print(f"[+] Pipeline complete: {progress.summary()}")
+
+
+def _run_verify_suite(target: str, root: Path, args) -> None:
+    """--verify: run every verify/ class against the engagement folder (active
+    testing, opt-in only), then re-render the report so the Active
+    Verification tab shows the results."""
+    from modules import verification
+    print("\n[*] Verification suite (--verify) — active testing: payloads at in-scope hosts")
+    results = verification.run_verify_suite(
+        root,
+        cookie=args.verify_cookie,
+        headers=args.verify_header or [],
+        slow=args.verify_slow,
+    )
+    completed = [r for r in results if r.get("returncode") == 0]
+    failed = [r["class"] for r in results if r.get("returncode") != 0]
+    print(f"\n[*] Verification suite: {len(completed)}/{len(results)} class(es) completed "
+          f"cleanly" + (f" (issues: {', '.join(failed)})" if failed else ""))
+    report_path = render_report_v2(root, target, root / "report.html", vuln_scan=args.vuln_scan)
+    print(f"[+] Report refreshed with verification results: {report_path}")
 
 
 # Everything Stage 9 writes. Moved aside before --scan so an earlier result is
@@ -304,13 +333,26 @@ STAGE9_OUTPUTS = (
 
 def _find_engagement(args) -> Path | None:
     """The folder a previous full run created: the newest
-    {client_name}_{YYYYMMDD} with -C, otherwise the bare target."""
+    {client_name}_{YYYYMMDD} with -C, otherwise the bare target. New runs
+    live under the dedicated engagements root (config.engagements_dir());
+    folders created before that root existed live directly in the repo root
+    and are still found (legacy)."""
+    bases = [config.engagements_dir(), config.REPO_ROOT]
     if not args.client_name:
-        root = Path(args.target)
-        return root if root.is_dir() else None
+        for base in bases:
+            root = base / args.target
+            if root.is_dir():
+                return root
+        return None
     dated = re.compile(re.escape(args.client_name) + r"_\d{8}")
-    matches = sorted(p for p in Path(".").iterdir() if p.is_dir() and dated.fullmatch(p.name))
-    return matches[-1] if matches else None
+    matches: dict[str, Path] = {}
+    for base in bases:
+        if not base.is_dir():
+            continue
+        for p in base.iterdir():
+            if p.is_dir() and dated.fullmatch(p.name):
+                matches.setdefault(p.name, p)  # engagements root wins ties
+    return matches[sorted(matches)[-1]] if matches else None
 
 
 def _archive_stage9(root: Path) -> None:
@@ -479,6 +521,28 @@ def main():
         help="rerun only Stage 9 checks, grading and the report on an earlier run's results "
         "folder (same target or -C; no scope flags)",
     )
+    general_group.add_argument(
+        "--verify", action="store_true",
+        help="opt-in ACTIVE testing: after the pipeline (or --recon-only / --scan), run "
+             "every verify/ class against the engagement folder (live exploit payloads at "
+             "in-scope hosts; the stored-XSS tier submits marker payloads to discovered "
+             "POST forms) and re-render report.html with the Active Verification tab "
+             "populated. Off by default -- a default run never fires exploit payloads",
+    )
+    general_group.add_argument(
+        "--verify-cookie", metavar="COOKIE",
+        help="with --verify: session Cookie header value for the authenticated verify tiers "
+             "(xss stored pass, idor authenticated object swap, debug_logic, graphapi)",
+    )
+    general_group.add_argument(
+        "--verify-header", action="append", metavar="NAME:VALUE",
+        help="with --verify: extra request header for the authenticated verify tiers (repeatable)",
+    )
+    general_group.add_argument(
+        "--verify-slow", action="store_true",
+        help="with --verify: also run the slow time-based tiers (sqli/rce sleep probes); "
+             "skipped by default",
+    )
     general_group.add_argument("--timeout", type=int, default=180, metavar="SECONDS", help="per-tool timeout (default: 180)")
     general_group.add_argument(
         "--config", metavar="PATH",
@@ -515,6 +579,9 @@ def main():
 
     if args.scan and args.recon_only:
         parser.error("--scan and --recon-only are opposites, pick one")
+
+    if not args.verify and (args.verify_cookie or args.verify_header or args.verify_slow):
+        parser.error("--verify-cookie/--verify-header/--verify-slow require --verify")
 
     if args.scan:
         run_scan_only(args, parser)

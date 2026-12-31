@@ -110,10 +110,20 @@ def browser_screenshot(url: str, out_path: Path, timeout_s: float) -> dict:
                 pass
 
 
-def build_session() -> requests.Session:
+def build_session(cookie: str | None = None, headers: list[str] | None = None) -> requests.Session:
+    """Requests session for in-scope probing. `cookie` is a raw Cookie header
+    value ('a=b; c=d') and `headers` is a list of 'Name: Value' lines --
+    operator-supplied auth for authenticated checks (stored XSS, authed
+    pages) so the tool itself never stores or guesses credentials."""
     session = requests.Session()
     session.verify = False
     session.headers.update({"User-Agent": USER_AGENT})
+    if cookie:
+        session.headers["Cookie"] = cookie.strip()
+    for header in headers or []:
+        if ":" in header:
+            name, value = header.split(":", 1)
+            session.headers[name.strip()] = value.strip()
     return session
 
 
@@ -246,9 +256,13 @@ def load_candidates(engagement_root: Path, vclass: str, hosts: set[str]) -> list
             for p in _url_params(line):
                 add(line, p, "GET", cand_file.name)
 
-    arjun_file = engagement_root / "Loot" / "arjun.txt"
-    if arjun_file.is_file():
-        for line in arjun_file.read_text(errors="replace").splitlines():
+    # Parameter brute-force hits: Loot/x8.txt (preferred tool) and/or the
+    # legacy/fallback Loot/arjun.txt -- same line format, one file per tool.
+    for brute_name in ("x8.txt", "arjun.txt"):
+        brute_file = engagement_root / "Loot" / brute_name
+        if not brute_file.is_file():
+            continue
+        for line in brute_file.read_text(errors="replace").splitlines():
             url_part, sep, rest = line.partition(" -> params: ")
             if not sep:
                 continue
@@ -257,7 +271,7 @@ def load_candidates(engagement_root: Path, vclass: str, hosts: set[str]) -> list
             url = url.strip()
             for p in (x.strip() for x in rest.split(",")):
                 if p:
-                    add(url, p, method, "arjun.txt")
+                    add(url, p, method, brute_name)
 
     params_file = engagement_root / "Loot" / "params.txt"
     if params_file.is_file():

@@ -347,7 +347,12 @@ def _xss_verification(root: Path) -> dict:
     Not part of the default pipeline -- see CLAUDE.md's verify/ section --
     so 'not_run' here just means that separate, opt-in tool was never
     pointed at this folder, not that anything failed."""
-    f = root / "Loot" / "xss_verification.json"
+    # verify/xss.py writes under Loot/verification/xss/; the Loot/ root
+    # path is the legacy location from before verification output moved
+    # into per-class folders.
+    f = root / "Loot" / "verification" / "xss" / "xss_verification.json"
+    if not f.exists():
+        f = root / "Loot" / "xss_verification.json"
     if not f.exists():
         return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
     try:
@@ -381,7 +386,11 @@ def _sqli_verification(root: Path) -> dict:
     finding does get a plain evidentiary screenshot of the PoC request's
     response (common.browser_screenshot() in sqli.py) -- embedded the same
     way xss.py's execution screenshots are."""
-    f = root / "Loot" / "sqli_verification.json"
+    # verify/sqli.py writes under Loot/verification/sqli/; the Loot/ root
+    # path is the legacy location.
+    f = root / "Loot" / "verification" / "sqli" / "sqli_verification.json"
+    if not f.exists():
+        f = root / "Loot" / "sqli_verification.json"
     if not f.exists():
         return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
     try:
@@ -405,6 +414,191 @@ def _sqli_verification(root: Path) -> dict:
     review = [r for r in rows
               if not r.get("confirmed")
               and r.get("verdict") in ("needs_manual_review", "anomalous_no_signature")]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _lfi_verification(root: Path) -> dict:
+    """verify/lfi.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "lfi" / "lfi_verification.json",
+              root / "Loot" / "lfi_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = []
+    for r in rows:
+        if not r.get("confirmed"):
+            continue
+        shot_path = root / r["screenshot"] if r.get("screenshot") else None
+        data_uri = ""
+        if shot_path and shot_path.exists():
+            try:
+                data_uri = "data:image/png;base64," + base64.b64encode(shot_path.read_bytes()).decode("ascii")
+            except OSError:
+                data_uri = ""
+        confirmed.append({**r, "screenshot_data_uri": data_uri})
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _ssrf_verification(root: Path) -> dict:
+    """verify/ssrf.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "ssrf" / "ssrf_verification.json",
+              root / "Loot" / "ssrf_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = []
+    for r in rows:
+        if not r.get("confirmed"):
+            continue
+        shot_path = root / r["screenshot"] if r.get("screenshot") else None
+        data_uri = ""
+        if shot_path and shot_path.exists():
+            try:
+                data_uri = "data:image/png;base64," + base64.b64encode(shot_path.read_bytes()).decode("ascii")
+            except OSError:
+                data_uri = ""
+        confirmed.append({**r, "screenshot_data_uri": data_uri})
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _ssti_verification(root: Path) -> dict:
+    """verify/ssti.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "ssti" / "ssti_verification.json",
+              root / "Loot" / "ssti_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = []
+    for r in rows:
+        if not r.get("confirmed"):
+            continue
+        shot_path = root / r["screenshot"] if r.get("screenshot") else None
+        data_uri = ""
+        if shot_path and shot_path.exists():
+            try:
+                data_uri = "data:image/png;base64," + base64.b64encode(shot_path.read_bytes()).decode("ascii")
+            except OSError:
+                data_uri = ""
+        confirmed.append({**r, "screenshot_data_uri": data_uri})
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _redirect_verification(root: Path) -> dict:
+    """verify/redirect.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "redirect" / "redirect_verification.json",
+              root / "Loot" / "redirect_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = [r for r in rows if r.get("confirmed")]
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _idor_verification(root: Path) -> dict:
+    """verify/idor.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "idor" / "idor_verification.json",
+              root / "Loot" / "idor_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = [r for r in rows if r.get("confirmed")]
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _rce_verification(root: Path) -> dict:
+    """verify/rce.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "rce" / "rce_verification.json",
+              root / "Loot" / "rce_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = [r for r in rows if r.get("confirmed")]
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _debug_logic_verification(root: Path) -> dict:
+    """verify/debug_logic.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "debug_logic" / "debug_logic_verification.json",
+              root / "Loot" / "debug_logic_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = [r for r in rows if r.get("confirmed")]
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
+    status = "ran_confirmed" if confirmed else "ran_no_confirmed"
+    return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
+
+
+def _graphapi_verification(root: Path) -> dict:
+    """verify/graphapi.py's output -- same loader shape as _sqli_verification()."""
+    for f in (root / "Loot" / "verification" / "graphapi" / "graphapi_verification.json",
+              root / "Loot" / "graphapi_verification.json"):
+        if f.exists():
+            break
+    else:
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    try:
+        rows = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "not_run", "confirmed": [], "review": [], "tested": 0}
+    confirmed = [r for r in rows if r.get("confirmed")]
+    review = [r for r in rows
+              if not r.get("confirmed") and r.get("verdict") == "needs_manual_review"]
     status = "ran_confirmed" if confirmed else "ran_no_confirmed"
     return {"status": status, "confirmed": confirmed, "review": review, "tested": len(rows)}
 
@@ -506,7 +700,7 @@ Stage 2 — <code>subdomain/alive_domain.txt</code> <code>login_endpoints.txt</c
 Stage 3 — <code>subdomain/INSCOPE_domain.txt</code> <code>INSCOPE_subdomain_ip.txt</code> <code>OUT_OF_SCOPE_domain.txt</code><br>
 Stage 4 — <code>nmap/naabu.txt</code> <code>nmap.txt</code> <code>smap.txt</code> <code>shodan.txt</code><br>
 Stage 5 — <code>Loot/katana.txt</code> <code>Loot/gau.txt</code> <code>Loot/cariddi.txt</code> <code>dirbrute/ffuf_&lt;host&gt;.txt</code> <code>subdomain/nowaf_subs.txt</code> <code>403_subs.txt</code><br>
-Stage 6b — <code>Loot/params.txt</code> <code>Loot/arjun.txt</code> · triage: <code>Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,debug_logic}.txt</code><br>
+Stage 6b — <code>Loot/params.txt</code> <code>Loot/x8.txt</code> (arjun fallback) · triage: <code>Loot/vuln_candidates/{sqli,xss,lfi,ssrf,redirect,idor,rce,ssti,debug_logic}.txt</code><br>
 Stage 6 — <code>JS/js_active.txt</code> <code>js_passive.txt</code> <code>all_js.txt</code> <code>js_live.txt</code> <code>jsleak.txt</code> <code>trufflehog.txt</code> <code>sourcemaps.txt</code> <code>recovered_src/</code> <code>beautified/</code> <code>semgrep.txt</code> (opt-in)<br>
 Stage 7 — <code>subdomain/eyewitness/</code> <code>nmap/eyewitness/</code><br>
 Stage 8 — <code>MISC/cloud_assets.txt</code> <code>MISC/s3_listing_&lt;bucket&gt;.txt</code><br>
@@ -545,21 +739,25 @@ def _focus_areas(root: Path) -> list[dict]:
 
 
 def _param_rows(root: Path) -> list[dict]:
-    """Loot/params.txt ("name [source] where") merged with arjun's hits."""
+    """Loot/params.txt ("name [source] where") merged with parameter
+    brute-force hits (Loot/x8.txt; Loot/arjun.txt is the legacy/fallback)."""
     rows: dict[str, dict] = {}
     for line in runner.read_lines(root / "Loot" / "params.txt"):
         name, source, where = (line.split(" ", 2) + ["", ""])[:3]
         row = rows.setdefault(name, {"name": name, "sources": [], "where": where})
         row["sources"].append(source.strip("[]"))
-    for line in runner.read_lines(root / "Loot" / "arjun.txt"):
-        url, _, params = line.partition(" -> params: ")
-        for name in filter(None, params.split(", ")):
-            row = rows.setdefault(name, {"name": name, "sources": [], "where": url})
-            if "arjun" not in row["sources"]:
-                row["sources"].insert(0, "arjun")
-                row["where"] = url
+    for fname, label in (("x8.txt", "x8"), ("arjun.txt", "arjun")):
+        for line in runner.read_lines(root / "Loot" / fname):
+            url, _, params = line.partition(" -> params: ")
+            for name in filter(None, params.split(", ")):
+                row = rows.setdefault(name, {"name": name, "sources": [], "where": url})
+                if label not in row["sources"]:
+                    row["sources"].insert(0, label)
+                    row["where"] = url
     # Brute-forced hits first: the site answers to them.
-    return sorted(rows.values(), key=lambda r: ("arjun" not in r["sources"], r["name"].lower()))
+    return sorted(rows.values(),
+                  key=lambda r: (not any(s in ("x8", "arjun") for s in r["sources"]),
+                                 r["name"].lower()))
 
 
 def _recon_detail(root: Path, vuln_scan: bool) -> dict:
@@ -614,6 +812,14 @@ def render_report_v2(engagement_root: Path, target: str, output_path: Path, *, v
         recon=_recon_detail(engagement_root, vuln_scan),
         xss_verification=_xss_verification(engagement_root),
         sqli_verification=_sqli_verification(engagement_root),
+        lfi_verification=_lfi_verification(engagement_root),
+        ssrf_verification=_ssrf_verification(engagement_root),
+        ssti_verification=_ssti_verification(engagement_root),
+        redirect_verification=_redirect_verification(engagement_root),
+        idor_verification=_idor_verification(engagement_root),
+        rce_verification=_rce_verification(engagement_root),
+        debug_logic_verification=_debug_logic_verification(engagement_root),
+        graphapi_verification=_graphapi_verification(engagement_root),
         attack_surface=_attack_surface_map(engagement_root),
     )
 
