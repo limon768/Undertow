@@ -263,7 +263,7 @@ BREAKOUT_PROBES = ["'", '"', "`", ")", "\\"]
 # context. The original "!" control false-blocked every numeric-context
 # param: `WHERE id = 1!` is itself an SQL syntax error, so the control
 # produced the same DB-error signature as the quote probe and the tier
-# refused to confirm (Northstar V-001/V-002/V-003 fell through to tier 2
+# refused to confirm (numeric-context params fell through to tier 2
 # unnecessarily). A trailing space is a valid SQL continuation in either
 # context (`1 ` / `'1 '`), so it stays clean for a genuinely quote-caused
 # error while still catching a page that DB-errors on any input at all.

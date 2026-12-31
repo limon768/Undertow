@@ -15,14 +15,13 @@ Parameter discovery and gf triage live in parameters.py (Stage 6b).
 
 The merge is the load-bearing part for downstream stages: Stage 6b parses
 forms/params out of exactly what lands in urls.txt, so every discovery
-source above must feed it, not just the crawlers. Before the 2026-12-30 fix,
-ffuf could find a live page (carrying a login form or a search box) and
-nothing would ever look at it, and cariddi's robots/sitemap crawl ran AFTER
-the merge so its often param-bearing URLs (/search?q=...,
-/marketing/preview?template=...) never reached parameter discovery. Both
-were real coverage holes found against the Northstar testbed: /search and
-/admin (whose page carries the staff login form posting to
-/admin/login.php) sat in dirbrute output while Stage 6b saw neither.
+source above must feed it, not just the crawlers. ffuf can find a live page
+(carrying a login form or a search box) that no crawler links to, and
+cariddi's robots/sitemap crawl harvests param-bearing URLs
+(/search?q=..., /preview?template=...) -- all of it has to enter the merged
+pool, or parameter discovery never sees those pages. The merged pool is then
+filtered to valid in-scope URLs on (host, port) combinations actually
+confirmed reachable (see _filter_live_pool), so archive noise can't swamp it.
 """
 from __future__ import annotations
 

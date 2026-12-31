@@ -1,3 +1,0 @@
-vpn.example.com
-test.example.com
-internal.example.com

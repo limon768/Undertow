@@ -46,17 +46,15 @@ subdomain enum ──▶ alive-host probe ──▶ SCOPE GATE ──▶ ports /
 | 2 | Alive host discovery | HTTP/HTTPS probe across an expanded port list (+ framework fingerprint: tech-detect + passive `whatweb -a 1` + signature profiles → `framework_map.txt` for Stage 10) | httpx, whatweb |
 | 3 | **Scope gate** (hard boundary) | IP/CIDR + FQDN-suffix match, minus explicit exclusions — everything downstream reads only this output | native, `ipaddress`-based |
 | 4 | Port scan | Targeted port list (no `-p-` sweep) + passive Shodan/InternetDB | naabu, nmap, smap, Shodan |
-| 5 | Web/URL discovery | Crawl + archive + content bruteforce + robots.txt/sitemap.xml harvest + OpenAPI schema harvest; arjun only gets URLs on in-scope hostnames (third-party links scraped off customer pages are never probed) | katana, gau, arjun, ffuf, cariddi, gf |
+| 5 | Web/URL discovery | Crawl + archive + content bruteforce + robots.txt/sitemap.xml harvest + OpenAPI schema harvest; the merged URL pool is filtered to in-scope hosts/confirmed ports (third-party links scraped off customer pages are never probed) | katana, gau, ffuf, cariddi, gf |
 | 6 | JS analysis | JSRecon methodology — live JS → secrets/links → verified-live check. Automatically recovers source maps and beautifies what's left minified | katana, gau, httpx, jsleak, trufflehog, (opt-in: semgrep) |
-| 6b | Parameter discovery | Param names from URLs/forms/JS/OpenAPI schemas, arjun brute-force in batches, `gf` pattern triage into `Loot/vuln_candidates/` | arjun, gf |
+| 6b | Parameter discovery | Param names from URLs/forms/JS/OpenAPI schemas, x8 parameter brute-force (arjun fallback), `gf` pattern triage into `Loot/vuln_candidates/` | x8, arjun, gf |
 | 6c | Attack surface mapping | Authentication/CSP/cookie profile, API-endpoint inventory with anonymous-access probe, client-side JS signal scan — feeds the report's Attack Surface Map tab | native |
 | 7 | Screenshots | EyeWitness over in-scope hosts + Stage 4's discovered HTTP(S) services | eyewitness |
 | 8 | Cloud assets | Brand-keyword bucket/container enumeration, public buckets auto-listed | cloud_enum |
 | 9 | Service/vuln checks | WordPress, TLS, SSH, IKE, subdomain takeover, social-link rot, git exposure, deser/JWT cookie fingerprints, clickjack — run last, in-scope only | wpscan, sslscan, testssl.sh, ssh-audit, ike-scan, subzy, socialhunter, (opt-in: nuclei, nikto) |
 | 10 | **Grading** (core deliverable) | Every finding gets Critical/High/Medium/Low/Info + a one-line rationale, ranked most-likely-vulnerable → least-likely; content-discovery hits graded against a dangerous-leak manifest with framework-aware severity (e.g. `.env` on Laravel = critical/APP_KEY-class); detected stacks also get a priority-ordered manual test plan (`Loot/manual_test_plan.txt`) | native |
 | 11 | Report generation | Single self-contained `report.html` — Dashboard / Attack Vectors / Leaked & Sensitive Data / Active Verification / Attack Surface Map / Recon Detail | native (Jinja2) |
-
-Full spec with every tool choice's reasoning: [`docs/workflow_v2.html`](docs/workflow_v2.html).
 
 ## Installation
 
@@ -183,7 +181,7 @@ engagements/Acme_Corp_20261001/
 │                   OUT_OF_SCOPE_domain.txt, alive_domain.txt,
 │                   framework_map.txt, whatweb_frameworks.txt, eyewitness/, ...
 ├── nmap/           naabu.txt, nmap.txt, smap.txt, shodan.txt, eyewitness/
-├── Loot/           katana.txt, gau.txt, arjun.txt, cariddi.txt,
+├── Loot/           katana.txt, gau.txt, x8.txt, cariddi.txt,
 │                   manual_test_plan.txt, vuln_candidates/
 ├── dirbrute/       ffuf_<host>.txt
 ├── JS/             jsleak.txt, trufflehog.txt, recovered_src/, beautified/, ...
@@ -251,17 +249,24 @@ engagement folder, sending real payloads at in-scope hosts to *prove* a
 candidate is exploitable:
 
 ```bash
-python3 verify/xss.py Acme_Corp_20261001    # confirmed + browser-fired XSS, PoC curls
-python3 verify/sqli.py Acme_Corp_20261001   # error/boolean/time SQLi confirmation
+python3 verify/xss.py engagements/Acme_Corp_20261001        # reflected + DOM + stored XSS
+python3 verify/sqli.py engagements/Acme_Corp_20261001       # error/boolean/time SQLi
+python3 verify/lfi.py engagements/Acme_Corp_20261001        # path traversal / file read
+python3 verify/ssrf.py engagements/Acme_Corp_20261001       # metadata / loopback fetches
+python3 verify/ssti.py engagements/Acme_Corp_20261001       # template injection canaries
+python3 verify/redirect.py engagements/Acme_Corp_20261001   # open redirect (HTTP + DOM)
+python3 verify/idor.py engagements/Acme_Corp_20261001       # object-reference / access control
+python3 verify/rce.py engagements/Acme_Corp_20261001        # non-destructive command injection
+python3 verify/debug_logic.py engagements/Acme_Corp_20261001  # debug surfaces / internal data
+python3 verify/graphapi.py engagements/Acme_Corp_20261001   # GraphQL introspection + queries
 ```
 
-Both require the engagement's authorization to cover active testing, and their
-output (`Loot/<class>_verification.txt/.json` + per-finding PoC folders with
-screenshots) feeds the report's Active Verification tab — never the graded
-Attack Vectors tab, which stays recon-evidence-only. Placeholders exist for the
-remaining classes (`lfi`, `ssrf`, `redirect`, `idor`, `rce`, `ssti`,
-`debug_logic`, `graphapi`) — they enumerate each class's candidates but send no
-payloads until implemented.
+Each sends payloads only where the engagement's authorization covers active
+testing. Output goes to `Loot/verification/<class>/` (`<class>_verification.txt` +
+`.json`, a self-contained `all_findings.html` overview, and per-finding
+`poc.html` + screenshot folders) and feeds the report's Active Verification
+tab — never the graded Attack Vectors tab, which stays recon-evidence-only.
+`--verify` (above) runs the whole suite automatically after the pipeline.
 
 ## Engagement console (`dashboard.py`)
 

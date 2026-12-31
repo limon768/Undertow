@@ -1189,7 +1189,7 @@ function newProjectModal(prefillClient, onDone, adoptFolder) {
         node.placeholder = ph || ""; if (ta) node.rows = ta;
         f[key] = node; body.appendChild(node);
       };
-      add("client", "Client / program name (required)", "e.g. Northstar Freight");
+      add("client", "Client / program name (required)", "e.g. Acme Corp");
       if (prefillClient) f.client.value = prefillClient;
       add("target", "Target (required)", "e.g. example.com or 203.0.113.10");
       add("scope", "Authorized scope — IPs / CIDRs, one per line", null, 3);

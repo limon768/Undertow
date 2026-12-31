@@ -39,10 +39,10 @@ Methodology, per scope-gated (url, param) candidate:
      signature to call confirmed without metadata content).
 
 Synthetic `=FUZZ` placeholder params (Stage 6b's gf-triage URL construction,
-e.g. /api/v1/fetch?url=FUZZ&dest=FUZZ&...) are dropped from the probe
-request: they are our own scaffolding, not real app input, and an app that
+e.g. /fetch?url=FUZZ&dest=FUZZ&...) are dropped from the probe request:
+they are our own scaffolding, not real app input, and an app that
 prioritises an earlier alias would otherwise resolve "FUZZ" instead of the
-payload (the exact shadowing seen on Northstar's /api/v1/fetch?url=FUZZ...).
+payload.
 
 Output: Loot/verification/ssrf/ssrf_verification.txt + .json + an overview
 all_findings.html (screenshots embedded, parameter, one-click PoC URL), plus

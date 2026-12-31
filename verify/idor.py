@@ -754,7 +754,7 @@ def main() -> int:
     ap.add_argument("--max-candidates", type=int, default=150)
     ap.add_argument("--cookie", metavar="COOKIE",
                      help="session Cookie header value for the authenticated object-swap tier "
-                          "(e.g. 'northstar_auth=demo.customer')")
+                          "(e.g. 'session=...')")
     ap.add_argument("--header", action="append", metavar="NAME:VALUE",
                      help="extra request header for the authenticated tier (repeatable)")
     args = ap.parse_args()

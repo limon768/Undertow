@@ -28,12 +28,11 @@ from .scope import filter_inscope_urls
 GF_CATEGORIES = ("sqli", "xss", "lfi", "ssrf", "redirect", "idor", "rce", "ssti", "debug_logic")
 COMMON_PARAMS = Path(__file__).parent.parent / "wordlists" / "params.txt"
 
-# Bounded per-host request budget for collect()'s form-parse GETs and
-# arjun's brute force together. Raised 50 -> 100 on 2026-12-30: with
-# ffuf/robots/sitemap/cariddi all feeding the merged URL pool now, a
-# 50-per-host cap ranked alphabetically started cutting exactly the
-# discovered-but-unlinked pages the wider pool exists to surface
-# (Northstar testbed: /search and /track landed right on the cap boundary).
+# Bounded per-host request budget for collect()'s form-parse GETs and the
+# parameter brute force together. With ffuf/robots/sitemap/cariddi all
+# feeding the merged URL pool, a 50-per-host cap ranked alphabetically cut
+# exactly the discovered-but-unlinked pages the wider pool exists to surface;
+# 100 gives those pages room.
 URL_CAP_PER_HOST = 100
 BATCH_SIZE = 10
 
@@ -56,8 +55,7 @@ JS_KEY_RE = re.compile(r"""(?:^|,)\s*["']?([A-Za-z_]\w{0,39})["']?\s*(?=[:,]|$)"
 
 # The app's own OpenAPI/Swagger schema, already crawled as a plain URL by
 # Stage 5, is a first-class parameter source: real API recon always reads
-# it, and on real engagements it routinely lists endpoints nothing else
-# links to (Northstar testbed: /api/v1/search?q= exists ONLY here — not in
+# it, and it routinely lists endpoints nothing else links to (not found in
 # any crawl, wordlist, sitemap or robots.txt).
 OPENAPI_NAME_RE = re.compile(r"(openapi|swagger)\.json?$", re.IGNORECASE)
 OPENAPI_PATH_CAP = 150  # bound pathological specs
@@ -226,9 +224,10 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
                 add(name, "openapi", endpoint)
             # A POST/PUT/PATCH endpoint declared in the spec (webhook
             # registration, fetch helpers, ...) only reveals its body
-            # parameters to the POST brute-forcer -- which used to run only
-            # on form actions, so OpenAPI-declared POST endpoints never got
-            # probed (missed Northstar's /api/v1/webhooks -> url SSRF).
+            # parameters to the POST brute-forcer -- which otherwise runs
+            # only on form actions, leaving OpenAPI-declared POST endpoints
+            # (e.g. a webhook-registration API with a body `url` field)
+            # unprobed.
             if post_ops and endpoint not in posts:
                 posts.append(endpoint)
     for page_url in select_urls(gets):
@@ -279,12 +278,11 @@ def collect(hosts: list[str], root: Path, timeout: int) -> tuple[dict, list[str]
         if resp is not None:
             names = js_names(resp.text)
             # A JS-collected param name is consumed ON the page that loads
-            # the script, not on the .js URL itself: ?ref= / ?ts= are read by
-            # campaign.js but the XSS target is /campaign?ref=... (probing
-            # the .js URL with ?ref= never reflects and is not the sink --
-            # Northstar V-010/V-012 were uncatchable this way). Attribute to
-            # each referring page; fall back to the JS URL only when no
-            # crawled page referenced the file (e.g. inline-only or
+            # the script, not on the .js URL itself: a DOM-sink param read by
+            # a script is exercised on the page that includes that script,
+            # and probing the .js URL with the param never reaches the sink.
+            # Attribute to each referring page; fall back to the JS URL only
+            # when no crawled page referenced the file (e.g. inline-only or
             # dynamically-loaded scripts).
             this_js = _norm_url(js_url)
             js_owners = js_pages.get(this_js) or [js_url]

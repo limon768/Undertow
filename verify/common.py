@@ -166,10 +166,9 @@ def get_inscope(session: requests.Session, url: str, hosts: set[str], **kwargs):
     so a payload-mangled Location -- e.g. a reflected parameter that makes
     the netloc bracketed -- raises ValueError("Invalid IPv6 URL") out of
     session.get itself. That is NOT a requests.RequestException, so every
-    caller must catch ValueError alongside it (found live: the Northstar
-    testbed's /redirect?url= endpoint builds its Location from the param,
-    and a mutation payload there crashed the whole verify run at
-    candidate 56 with all results unwritten)."""
+    caller must catch ValueError alongside it (an open-redirect endpoint
+    that builds its Location from the parameter can crash the whole verify
+    run with results unwritten otherwise)."""
     resp = None
     for _ in range(5):
         resp = session.get(url, allow_redirects=False, **kwargs)

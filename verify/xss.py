@@ -1513,8 +1513,8 @@ def main() -> int:
         # Belt-and-braces: probe_candidate and run_mutations catch their own
         # request errors, but an unforeseen exception in either must cost one
         # candidate row -- not the whole run (a crash before the output files
-        # are written loses every finding; that exact failure happened against
-        # the Northstar testbed). Anything unexpected becomes an error row.
+        # are written loses every finding). Anything unexpected becomes an
+        # error row.
         try:
             probe = probe_candidate(session, cand, hosts, args.timeout)
         except Exception as exc:  # noqa: BLE001

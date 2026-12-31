@@ -1,3 +1,0 @@
-[+] Found [AWS access key ID] [AKIAFAKEEXAMPLE12345] [https://www.example.com/static/app.min.js]
-[+] Found [Stripe live secret key] [sk_live_FAKEFAKEFAKEFAKE0000] [https://portal.example.com/assets/config.js]
-[+] Found link: [/api/internal/admin/reset-password] in [https://portal.example.com/assets/config.js] 

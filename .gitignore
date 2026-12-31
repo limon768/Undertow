@@ -1,8 +1,5 @@
-# output/ holds both throwaway generated reports (ignored) and the checked-in
-# design-reference mocks CLAUDE.md calls essential reading (tracked below).
-output/*
-!output/example_engagement/
-!output/example_report_v2.html
+# Generated reports and example output — never committed.
+output/
 .venv/
 tools/
 tmp/
@@ -10,14 +7,12 @@ __pycache__/
 *.log
 *.pyc
 
-# Real engagement data lives under engagements/ and must never be committed —
-# this repo is the tool, not a record of any engagement's data. Folders from
-# before the dedicated root existed (created directly in the repo root) stay
-# untracked; add any such name here if one ever gets committed by accident.
+# Engagement data lives under engagements/ — this repo is the tool, not a
+# record of any engagement's data. Never commit it.
 engagements/
 install.log
 
-# The console's own state: access-code hash, audit log, project index,
-# pasted scope uploads and streamed logs. Engagement data - never commit.
+# The console's own local state: project index, pasted scope uploads,
+# streamed logs. Never commit.
 .dashboard/
 .undertow.config

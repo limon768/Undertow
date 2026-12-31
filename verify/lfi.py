@@ -31,10 +31,10 @@ Methodology, per scope-gated (url, param) candidate:
      second request.
 
 Synthetic `=FUZZ` placeholder params (Stage 6b's gf-triage URL construction,
-e.g. /api/v1/files?name=FUZZ&page=FUZZ&...) are dropped from the probe
-request: they are our own scaffolding, not real app input, and an app that
+e.g. /files?name=FUZZ&page=FUZZ&...) are dropped from the probe request:
+they are our own scaffolding, not real app input, and an app that
 prioritises an earlier alias would otherwise resolve "FUZZ" instead of the
-payload (the exact shadowing seen on Northstar's synthetic gf URLs).
+payload.
 
 Output: Loot/verification/lfi/lfi_verification.txt + .json + an overview
 all_findings.html (screenshots embedded, parameter, one-click PoC URL), plus

@@ -1,3 +1,0 @@
-www.example.com
-portal.example.com
-cdn.example.com

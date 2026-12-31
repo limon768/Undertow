@@ -354,8 +354,8 @@ def build_poc_html(cand: "common.Candidate", row: dict, poc_url: str) -> str:
         )
         steps = [
             "Open the PoC URL in a browser (reproduces the page with the marker URL supplied).",
-            "Activate the link/button the page wires the parameter into (the testbed uses a "
-            "click handler that assigns window.location).",
+            "Activate the link/button the page wires the parameter into (a click handler "
+            "that assigns window.location is the common case).",
             "Observe the browser navigating to the supplied URL.",
         ]
     else:

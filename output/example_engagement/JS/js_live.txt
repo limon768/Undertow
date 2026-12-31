@@ -1,2 +1,0 @@
-https://www.example.com/static/app.min.js [200]
-https://portal.example.com/assets/config.js [200]
